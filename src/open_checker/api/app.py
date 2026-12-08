@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -32,7 +32,7 @@ def create_app(settings: Settings | None = None, *, db: Database | None = None) 
     scheduler = FlowScheduler(database, runtime, enabled=settings.scheduler_enabled)
 
     @asynccontextmanager
-    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         await runtime.start()
         scheduler.start()
         log.info("open-checker ready (default model: %s)", settings.resolve_default_model())

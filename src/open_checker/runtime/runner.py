@@ -83,23 +83,24 @@ class Runtime:
 
     def _spawn(self, coro: Any) -> None:
         """Run ``coro`` in the background on the runtime's loop (safe to call from any thread)."""
-        if self._loop is None:
+        loop = self._loop
+        if loop is None:
             coro.close()
             raise RuntimeError("Runtime not started")
 
         def create() -> None:
-            task = self._loop.create_task(coro)  # type: ignore[union-attr]
+            task = loop.create_task(coro)
             self._tasks.add(task)
             task.add_done_callback(self._tasks.discard)
 
         try:
-            in_loop = asyncio.get_running_loop() is self._loop
+            in_loop = asyncio.get_running_loop() is loop
         except RuntimeError:
             in_loop = False
         if in_loop:
             create()
         else:
-            self._loop.call_soon_threadsafe(create)
+            loop.call_soon_threadsafe(create)
 
     async def wait_idle(self) -> None:
         """Wait for all background work (used by tests and the CLI)."""

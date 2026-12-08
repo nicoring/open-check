@@ -85,5 +85,5 @@ Everything the agent writes is reviewable and reversible (`WikiRevision` with be
 
 ## Quality gates
 
-`make check` runs: ruff (lint + format check), mypy `--strict`, pytest (unit + API end-to-end
+`make check` runs: ruff (lint + format check), ty (Astral type checker), pytest (unit + API end-to-end
 learning loop + scripted-LLM path), oxlint, `tsc -b` (strict), vitest.

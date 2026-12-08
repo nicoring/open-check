@@ -24,7 +24,7 @@ check: check-py check-ui
 check-py:
 	uv run ruff check src tests
 	uv run ruff format --check src tests
-	uv run mypy
+	uv run ty check --error-on-warning
 	uv run pytest -q
 
 check-ui:

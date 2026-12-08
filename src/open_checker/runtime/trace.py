@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
@@ -55,7 +55,7 @@ class Recorder:
         self.add(Step("note", title, data))
 
     @contextmanager
-    def timed(self, type_: str, title: str, **data: Any) -> Iterator[dict[str, Any]]:
+    def timed(self, type_: str, title: str, **data: Any) -> Generator[dict[str, Any]]:
         """Record a step with its duration. Yields a dict the caller can add result data to."""
         extra: dict[str, Any] = {}
         start = time.perf_counter()
