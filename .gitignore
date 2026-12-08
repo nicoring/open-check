@@ -1,0 +1,19 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# open-checker
+data/
+.env
+frontend/node_modules/
+frontend/dist/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
