@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
-import { api, type Connector, type ConnectorKind, type ConnectorTest } from '../api'
+import { api, type Connector, type ConnectorKind, type ConnectorTest, type ToolPolicy } from '../api'
 import { Button, Card, EmptyState, ErrorNote, Field, Loading, Modal, PageHeader } from '../ui'
 import { cx, inputCls } from '../lib'
 import { useProjectId } from '../hooks'
@@ -62,6 +62,7 @@ function ConnectorRow({ c }: { c: Connector }) {
   const qc = useQueryClient()
   const [result, setResult] = useState<ConnectorTest | null>(null)
   const [editing, setEditing] = useState(false)
+  const [perms, setPerms] = useState(false)
   const test = useMutation({ mutationFn: () => api.testConnector(c.id), onSuccess: setResult })
   const toggle = useMutation({ mutationFn: () => api.updateConnector(c.id, { enabled: !c.enabled }), onSuccess: () => void qc.invalidateQueries() })
   const del = useMutation({ mutationFn: () => api.deleteConnector(c.id), onSuccess: () => void qc.invalidateQueries() })
@@ -75,10 +76,21 @@ function ConnectorRow({ c }: { c: Connector }) {
             {!c.enabled ? <span className="rounded bg-amber-50 px-1.5 py-0.5 text-xs text-warning-ink">disabled</span> : null}
           </div>
           <p className="mt-0.5 text-sm text-stone-600">{c.description || 'No description — add one so agents know what this source is for.'}</p>
+          {Object.keys(c.tool_policy).length ? (
+            <p className="mt-1 text-xs text-stone-500">
+              {Object.entries(c.tool_policy)
+                .filter(([, v]) => v !== 'allow')
+                .map(([t, v]) => `${t}: ${v === 'ask' ? 'needs approval' : 'blocked'}`)
+                .join(' · ')}
+            </p>
+          ) : null}
         </div>
         <div className="flex gap-1">
           <Button size="sm" icon="play" loading={test.isPending} onClick={() => test.mutate()}>
             Test
+          </Button>
+          <Button size="sm" variant="ghost" icon="shield" onClick={() => setPerms((v) => !v)}>
+            Permissions
           </Button>
           <Button size="sm" variant="ghost" icon="edit" onClick={() => setEditing(true)}>
             Edit
@@ -110,10 +122,72 @@ function ConnectorRow({ c }: { c: Connector }) {
           )}
         </div>
       ) : null}
+      {perms ? <ToolPolicyEditor c={c} /> : null}
       <Modal open={editing} onClose={() => setEditing(false)} title={`Edit ${c.name}`}>
         <EditConnector c={c} onDone={() => setEditing(false)} />
       </Modal>
     </Card>
+  )
+}
+
+const POLICIES: { key: ToolPolicy; label: string; hint: string }[] = [
+  { key: 'allow', label: 'Allow', hint: 'Agents call it freely' },
+  { key: 'ask', label: 'Ask', hint: 'Each call waits for your approval in Review' },
+  { key: 'block', label: 'Block', hint: 'Agents never see it' },
+]
+
+/** Per-tool permissions: read-only tools stay on allow; anything that changes the world should ask. */
+function ToolPolicyEditor({ c }: { c: Connector }) {
+  const qc = useQueryClient()
+  const test = useQuery({ queryKey: ['connector-tools', c.id], queryFn: () => api.testConnector(c.id), staleTime: 60_000 })
+  const m = useMutation({
+    mutationFn: (policy: Record<string, ToolPolicy>) => api.updateConnector(c.id, { tool_policy: policy }),
+    onSuccess: () => void qc.invalidateQueries({ queryKey: ['connectors'] }),
+  })
+  if (test.isLoading) return <div className="mt-3"><Loading label="Loading tools…" /></div>
+  if (!test.data?.ok) return <div className="mt-3"><ErrorNote error={test.data?.error ?? test.error} /></div>
+  return (
+    <div className="mt-3 rounded-lg border border-stone-200">
+      <div className="border-b border-stone-100 px-3 py-2 text-xs text-stone-500">
+        {POLICIES.map((p) => `${p.label}: ${p.hint}`).join(' · ')}
+      </div>
+      <ul className="divide-y divide-stone-100">
+        {test.data.tools.map((t) => {
+          const current = c.tool_policy[t.name] ?? 'allow'
+          return (
+            <li key={t.name} className="flex items-center justify-between gap-3 px-3 py-2">
+              <div className="min-w-0">
+                <div className="font-mono text-sm">{t.name}</div>
+                <div className="truncate text-xs text-stone-500">{t.description}</div>
+              </div>
+              <div className="flex shrink-0 overflow-hidden rounded-lg border border-stone-200" role="radiogroup" aria-label={`Permission for ${t.name}`}>
+                {POLICIES.map((p) => (
+                  <button
+                    key={p.key}
+                    role="radio"
+                    aria-checked={current === p.key}
+                    title={p.hint}
+                    disabled={m.isPending}
+                    onClick={() => {
+                      const next = { ...c.tool_policy, [t.name]: p.key }
+                      if (p.key === 'allow') delete next[t.name]
+                      m.mutate(next)
+                    }}
+                    className={cx(
+                      'px-2.5 py-1 text-xs font-medium',
+                      current === p.key ? (p.key === 'block' ? 'bg-critical-ink text-white' : p.key === 'ask' ? 'bg-amber-500 text-stone-950' : 'bg-stone-900 text-white') : 'bg-white text-stone-600 hover:bg-stone-50',
+                    )}
+                  >
+                    {p.label}
+                  </button>
+                ))}
+              </div>
+            </li>
+          )
+        })}
+      </ul>
+      <ErrorNote error={m.error} />
+    </div>
   )
 }
 
@@ -173,7 +247,7 @@ function AddConnector({ projectId, onDone }: { projectId: number; onDone: () => 
   const [formError, setFormError] = useState<string | null>(null)
 
   const m = useMutation({
-    mutationFn: (config: Record<string, unknown>) => api.createConnector(projectId, { name, kind, description, config, enabled: true }),
+    mutationFn: (config: Record<string, unknown>) => api.createConnector(projectId, { name, kind, description, config, tool_policy: {}, enabled: true }),
     onSuccess: () => {
       void qc.invalidateQueries()
       onDone()

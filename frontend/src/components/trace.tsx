@@ -6,7 +6,9 @@ import { Icon, type IconName } from '../ui'
 const TYPE_ICON: Record<string, IconName> = {
   tool: 'tool',
   code: 'code',
-  wiki: 'book',
+  knowledge: 'book',
+  dashboard: 'grid',
+  agent: 'bot',
   note: 'sparkle',
   error: 'alert',
 }

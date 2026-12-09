@@ -15,8 +15,8 @@ from fastapi.staticfiles import StaticFiles
 from ..config import Settings, get_settings
 from ..db import Database
 from ..runtime.runner import Runtime
-from ..scheduler import FlowScheduler
-from . import routes_chat, routes_flows, routes_projects, routes_wiki
+from ..scheduler import AgentScheduler
+from . import routes_agents, routes_chat, routes_dashboards, routes_evals, routes_files, routes_projects
 from .state import AppState
 
 log = logging.getLogger(__name__)
@@ -29,7 +29,8 @@ def create_app(settings: Settings | None = None, *, db: Database | None = None) 
     database = db or Database(settings.db_path)
     database.create_all()
     runtime = Runtime(database, settings)
-    scheduler = FlowScheduler(database, runtime, enabled=settings.scheduler_enabled)
+    scheduler = AgentScheduler(database, runtime, enabled=settings.scheduler_enabled)
+    runtime.on_agents_changed = scheduler.sync_project
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
@@ -42,7 +43,7 @@ def create_app(settings: Settings | None = None, *, db: Database | None = None) 
             scheduler.shutdown()
             await runtime.stop()
 
-    app = FastAPI(title="open-checker", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="open-checker", version="0.2.0", lifespan=lifespan)
     app.state.oc = AppState(settings=settings, db=database, runtime=runtime, scheduler=scheduler)
     app.add_middleware(
         CORSMiddleware,
@@ -50,7 +51,7 @@ def create_app(settings: Settings | None = None, *, db: Database | None = None) 
         allow_methods=["*"],
         allow_headers=["*"],
     )
-    for r in (routes_projects, routes_flows, routes_wiki, routes_chat):
+    for r in (routes_projects, routes_agents, routes_files, routes_dashboards, routes_evals, routes_chat):
         app.include_router(r.router)
 
     @app.get("/api/health")

@@ -9,9 +9,9 @@ import { cx, stepSummary } from '../lib'
 
 export interface ChatAnchor {
   projectId: number
-  flowId?: number
+  agent?: string
   runId?: number
-  insightKey?: string
+  findingKey?: string
   title?: string
 }
 
@@ -43,9 +43,9 @@ export function ChatPanel({
     mutationFn: async (content: string) => {
       if (cid === null) {
         const c = await api.createConversation(anchor.projectId, {
-          flow_id: anchor.flowId,
+          agent: anchor.agent,
           run_id: anchor.runId,
-          insight_key: anchor.insightKey,
+          finding_key: anchor.findingKey,
           title: anchor.title,
           message: content,
         })
@@ -87,7 +87,7 @@ export function ChatPanel({
               <Icon name="chat" className="size-5" />
             </div>
             <p className="text-sm text-stone-600">
-              Ask the analyst to dig deeper. It can query every connected source, and you can teach it context worth remembering.
+              Ask the agent to dig deeper. It can query the sources it has access to, and when you correct it, it proposes what to remember.
             </p>
             {suggestions.length ? (
               <div className="mt-4 flex flex-col items-center gap-2">
@@ -110,9 +110,9 @@ export function ChatPanel({
         ) : null}
         {conv.data?.proposals.length ? (
           <div className="space-y-2">
-            <div className="text-xs font-semibold uppercase tracking-wider text-stone-500">Knowledge proposed in this conversation</div>
+            <div className="text-xs font-semibold uppercase tracking-wider text-stone-500">Changes proposed in this conversation</div>
             {conv.data.proposals.map((p) => (
-              <ProposalCard key={p.id} proposal={p} compact />
+              <ProposalCard key={p.id} proposal={p} compact projectId={anchor.projectId} />
             ))}
           </div>
         ) : null}
@@ -130,7 +130,7 @@ export function ChatPanel({
           <textarea
             className="block max-h-40 min-h-[42px] w-full resize-none rounded-lg border border-stone-300 px-3 py-2.5 text-sm focus:border-sky-600 focus:ring-2 focus:ring-sky-600/20 focus:outline-none"
             rows={1}
-            placeholder={busy ? 'The analyst is working…' : 'Ask a question or share context…'}
+            placeholder={busy ? 'The agent is working…' : 'Ask a question or share context…'}
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
             onKeyDown={(e) => {

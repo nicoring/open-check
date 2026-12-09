@@ -1,18 +1,24 @@
-import { lazy, Suspense } from 'react'
+import { type ComponentType, lazy, Suspense } from 'react'
 import { Route, Routes } from 'react-router-dom'
 import { ProjectLayout } from './pages/Layout'
 import { EmptyState, Loading } from './ui'
 
-const AskPage = lazy(() => import('./pages/Ask').then((m) => ({ default: m.AskPage })))
-const BriefingPage = lazy(() => import('./pages/Briefing').then((m) => ({ default: m.BriefingPage })))
-const FlowPage = lazy(() => import('./pages/Flow').then((m) => ({ default: m.FlowPage })))
-const FlowsPage = lazy(() => import('./pages/Flows').then((m) => ({ default: m.FlowsPage })))
-const KnowledgePage = lazy(() => import('./pages/Knowledge').then((m) => ({ default: m.KnowledgePage })))
-const ProjectsPage = lazy(() => import('./pages/Projects').then((m) => ({ default: m.ProjectsPage })))
-const RunPage = lazy(() => import('./pages/Run').then((m) => ({ default: m.RunPage })))
-const RunsPage = lazy(() => import('./pages/Runs').then((m) => ({ default: m.RunsPage })))
-const SettingsPage = lazy(() => import('./pages/Settings').then((m) => ({ default: m.SettingsPage })))
-const SourcesPage = lazy(() => import('./pages/Sources').then((m) => ({ default: m.SourcesPage })))
+const page = <K extends string>(load: () => Promise<Record<K, ComponentType>>, name: K) => lazy(() => load().then((m) => ({ default: m[name] })))
+
+const ActivityPage = page(() => import('./pages/Runs'), 'ActivityPage')
+const AgentPage = page(() => import('./pages/Agent'), 'AgentPage')
+const AgentsPage = page(() => import('./pages/Agents'), 'AgentsPage')
+const AskPage = page(() => import('./pages/Ask'), 'AskPage')
+const DashboardPage = page(() => import('./pages/Dashboard'), 'DashboardPage')
+const DashboardsPage = page(() => import('./pages/Dashboards'), 'DashboardsPage')
+const EvalsPage = page(() => import('./pages/Evals'), 'EvalsPage')
+const HomePage = page(() => import('./pages/Home'), 'HomePage')
+const KnowledgePage = page(() => import('./pages/Knowledge'), 'KnowledgePage')
+const ProjectsPage = page(() => import('./pages/Projects'), 'ProjectsPage')
+const ReviewPage = page(() => import('./pages/Review'), 'ReviewPage')
+const RunPage = page(() => import('./pages/Run'), 'RunPage')
+const SettingsPage = page(() => import('./pages/Settings'), 'SettingsPage')
+const SourcesPage = page(() => import('./pages/Sources'), 'SourcesPage')
 
 export default function App() {
   return (
@@ -20,12 +26,16 @@ export default function App() {
       <Routes>
         <Route path="/" element={<ProjectsPage />} />
         <Route path="/p/:pid" element={<ProjectLayout />}>
-          <Route index element={<BriefingPage />} />
-          <Route path="flows" element={<FlowsPage />} />
-          <Route path="flows/:fid" element={<FlowPage />} />
-          <Route path="runs" element={<RunsPage />} />
+          <Route index element={<HomePage />} />
+          <Route path="agents" element={<AgentsPage />} />
+          <Route path="agents/:slug" element={<AgentPage />} />
+          <Route path="dashboards" element={<DashboardsPage />} />
+          <Route path="dashboards/:slug" element={<DashboardPage />} />
           <Route path="runs/:rid" element={<RunPage />} />
-          <Route path="knowledge" element={<KnowledgePage />} />
+          <Route path="activity" element={<ActivityPage />} />
+          <Route path="review" element={<ReviewPage />} />
+          <Route path="workspace" element={<KnowledgePage />} />
+          <Route path="evals" element={<EvalsPage />} />
           <Route path="sources" element={<SourcesPage />} />
           <Route path="ask" element={<AskPage />} />
           <Route path="ask/:cid" element={<AskPage />} />

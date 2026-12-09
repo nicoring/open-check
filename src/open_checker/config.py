@@ -16,7 +16,7 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="OPEN_CHECKER_", env_file=".env", extra="ignore")
 
     data_dir: Path = Path("data")
-    """Where the SQLite database and the per-project wikis live."""
+    """Where the SQLite database and the per-project workspaces live."""
 
     default_model: str | None = None
     """pydantic-ai model string, e.g. ``anthropic:claude-opus-5-5`` or ``openai:gpt-5``.
@@ -35,8 +35,8 @@ class Settings(BaseSettings):
         return self.data_dir / "open_checker.db"
 
     @property
-    def wiki_root(self) -> Path:
-        return self.data_dir / "wikis"
+    def workspace_root(self) -> Path:
+        return self.data_dir / "projects"
 
     def resolve_default_model(self) -> str:
         if self.default_model:

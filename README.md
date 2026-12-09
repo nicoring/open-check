@@ -1,21 +1,21 @@
 # open-checker
 
-**Your daily checks, done by agents.** open-checker is a vendor-agnostic runtime for
-context-aware autonomous agents that go through your tools — data warehouse, product analytics,
-support desk, traces and observability, anything with an MCP server or a REST API — combine what
-they see, and hand you a short **briefing** of what actually needs attention.
+**Agents for your data, built from simple blocks.** open-checker is a vendor-agnostic runtime
+and UI for context-aware autonomous agents that work across your tools — data warehouse,
+product analytics, support desk, observability, anything with an MCP server or a REST API.
 
-It is the AI-driven version of a dashboard: instead of fixed charts you scan every morning, you
-get a report written for someone with two minutes, with views picked for *today's* situation.
-Drill-down is a conversation with the agent. Every flow learns over time through a shared,
-human-reviewed markdown knowledge base.
+There is no fixed product shape to fit into. Instead there are a few building blocks you
+combine, and that the AI can improve under your control:
 
 ```
- Sources (MCP / REST) ──► Flow agent (pydantic-ai) ──► Briefing (headline, insights, views)
-        ▲                     │  code mode (Monty sandbox)        │
-        │                     ▼                                    ▼
-        └──────────── Knowledge base (markdown wiki) ◄── training · feedback · drill-down
-                         (changes are reviewed by a human)
+ Sources (MCP / REST)  ──►  queries ──► panels ──► dashboards        (Grafana-style, with variables)
+        │                        ▲
+        ▼                        │ embed
+ Agents (instructions + skills + rules + tools + triggers + policy) ──► documents, findings, data
+        ▲        │ propose changes                       │
+        │        ▼                                        ▼
+ Workspace files (facts, playbooks, rules, agents,   comments · corrections · feedback
+ dashboards, queries, test cases) ◄── review / tests (eval replay) ── your decision
 ```
 
 ## Quick start
@@ -26,29 +26,36 @@ Requirements: Python 3.13 with [uv](https://docs.astral.sh/uv/), Node.js ≥ 22 
 uv sync
 (cd frontend && npm install && npm run build)    # builds the UI into frontend/dist
 
-# optional: a real model (any pydantic-ai provider works, see "Models")
+# optional: a real model (any pydantic-ai provider works, see "How agents work")
 export ANTHROPIC_API_KEY=...
 
 uv run open-checker serve                         # http://127.0.0.1:8000
 ```
 
-Open the app and click **Load demo project**. Without an API key everything still works, using
-an offline, deterministic demo model (see below), so you can explore the whole product.
+Open the app and click **Load demo project**. Without an API key everything still works, using an
+offline, deterministic demo model that only understands the demo sources.
 
-A suggested tour of the demo:
+A tour of the demo (a fictional B2B SaaS, six customers, five systems, four planted situations
+that only show up when sources are combined):
 
-1. **Flows → Daily customer health → Train** — the agent explores five sources and proposes
-   baselines, customer profiles and a data-source guide.
-2. **Knowledge → Review** — accept, edit or reject what it learned (diffs shown).
-3. **Run now** — the briefing finds the four planted situations, each of which only shows up
-   when sources are combined: a churn risk (usage ↓ + angry tickets + renewal in 24 days), an
-   incident (error spike right after a deploy, already reported by the customer), a tracking
-   gap (an event vanished while usage is flat), and an upsell signal.
-4. **Ask about this** on an insight — drill down in a conversation; the agent pulls data from
-   all sources in one sandboxed script.
-5. Mark the tracking gap **not useful** with a note ("expected, they migrate their SDK"),
-   accept the resulting knowledge proposal, and **Run now** again — the briefing now lists it
-   as known/expected, and the insight shows as resolved.
+1. **Dashboards → Customer health** — pick a customer; panels query the CRM, warehouse,
+   analytics, support and observability, one of them with Python across sources. Edit a panel
+   or add one: the query editor previews results live.
+2. **Agents → Daily customer health → Run now** — the agent writes a document with embedded
+   panels and tracked findings (new / ongoing / resolved). A *Critical triage* agent is chained
+   after it and starts automatically because there is a critical finding.
+3. On the run, **select any sentence** and comment: ask a question, or correct the agent.
+   Corrections make the agent propose a rule, fact or playbook change.
+4. Mark the Everfield tracking-gap finding **not useful** with a reason. In **Review**, click
+   **Run tests** on the proposed rule: the change is replayed against the saved test cases and
+   flags that it breaks the two tests expecting that finding — which is the point. Accept it
+   anyway (and update those tests), run the agent again: Everfield is now a known issue.
+5. On a good run, **Save as test** — its recorded source data plus your expectations become a
+   regression test for every future change.
+6. **Agents → Configure** — instructions, skills (playbooks), sources, tool groups, triggers
+   (cron, webhook, after another agent), output (findings, JSON schema), model, limits, and per
+   kind of change whether the agent may apply it itself, only if its tests pass, or never.
+7. **Sources → Permissions** — per tool: allow, ask (each call waits for approval), or block.
 
 ### Development
 
@@ -56,47 +63,54 @@ A suggested tour of the demo:
 uv run open-checker serve --reload                # API on :8000
 (cd frontend && npm run dev)                      # UI on :5173, proxies /api to :8000
 
-make check                                        # all linters, type checkers and tests
+make check                                        # ruff, ty, pytest, oxlint, tsc, vitest
 ```
 
-CLI: `open-checker seed-demo`, `open-checker run <flow_id> [--training]`.
+CLI: `open-checker seed-demo`, `open-checker run <project-slug> <agent-slug> [--input TEXT]`.
 
-## Concepts
+## Building blocks
 
-| Concept | What it is |
-| --- | --- |
-| **Project** | A product / team context. Owns sources, flows and one knowledge base. |
-| **Source** (connector) | An MCP server (streamable HTTP URL or stdio command), a REST API (declare endpoints as JSON), or a built-in demo system. Agents see each source as a module of functions. `${ENV_VAR}` placeholders in configs keep secrets out of the database. |
-| **Flow** | A recurring check: a brief ("what should the agent check?"), an audience, a set of sources, a cron schedule and optionally a model. |
-| **Run** | One execution of a flow. *Check* runs produce a briefing; *training* runs produce knowledge. Every run has a trace (each data call, code execution and knowledge lookup with timings), token usage and status. |
-| **Briefing** (report) | Headline, overall health, TL;DR, prioritized **insights** (with evidence, recommended action, confidence), 1–4 supporting views chosen by the agent (KPI tiles, entity health grid, time series, tables, markdown) and what was checked and fine. |
-| **Insight** | Has a stable `key` across runs, so it is tracked as *new*, *ongoing (since …)* or *resolved*. You can rate it and add context. |
-| **Knowledge base** | Markdown pages on disk (`data/wikis/<project>/`), shared by all flows of a project and included in every agent's context. Agents propose changes; you review them (or enable auto-apply). Every change is a revision you can diff and undo. |
-| **Ask** (drill-down) | Conversations with the analyst, optionally anchored on a briefing / insight. It can query all sources and propose knowledge (`remember`). |
+| Block | What it is | Where it lives |
+| --- | --- | --- |
+| **Source** | An MCP server (URL or stdio command), a REST API (endpoints declared as JSON) or a demo system. Per-tool policy: allow / ask / block. `${ENV_VAR}` placeholders keep secrets out of the database. | DB |
+| **Query** | `{source, tool, args}`, `{code}` (Python in the sandbox, sources importable as modules) or `{ref}` to a saved query. Any JSON result becomes **data frames**. `${var}` interpolation. | inline, or `queries/*.yaml` |
+| **Panel** | A query (or inline data) plus a visualization — `timeseries`, `bar`, `stat`, `table`, `status`, `text` — and options (unit, decimals, scale, fields, series_by, thresholds, highlight_from, …). | in dashboards and documents |
+| **Dashboard** | Variables (from a query or a list) and panels on a grid. People and agents run them. | `dashboards/*.yaml` |
+| **Agent** | Front matter (sources, skills, tools, model, triggers, output, limits, policy) and a markdown body: its instructions. | `agents/<slug>.md` |
+| **Playbook** | How to do something. Agents load the ones listed as skills and can read the rest. | `playbooks/*.md` |
+| **Rule** | A short binding instruction, optionally for some agents (`applies_to`) and with `expires`. | `rules/*.md` |
+| **Fact** | What is true about your product, customers and systems. | any other `.md` |
+| **Test case** | Input, a recorded snapshot of source data, and expectations (finding / no_finding / mentions / not_mentions / max_tool_calls / judge). | `evals/<agent>/*.yaml` |
+| **Run** | One execution: a markdown **document** with embedded panels, optional **findings** (stable keys, tracked across runs) and optional **data** matching a JSON schema; a trace, usage and a snapshot of every source call. | DB |
+| **Comment** | Question, correction or note on a run, a selected passage, a finding or a file. Questions and corrections are answered by the agent in a conversation. | DB |
+| **Proposal** | An agent's change to a workspace file, validated before it is queued; with diff and test results. | DB |
+
+Every workspace file is plain text on disk (`data/projects/<slug>/`), versioned on every change
+(diff and undo in the UI), and validated before it is written.
 
 ## How agents work
 
-* Built on **pydantic-ai**; the model is any pydantic-ai model id (`anthropic:claude-opus-5-5`
-  by default when `ANTHROPIC_API_KEY` is set, `openai:gpt-5`, `google-gla:…`, local models, …),
-  configurable per flow.
-* **Code mode**: instead of one model round-trip per tool call, the agent writes a Python snippet
-  that runs in [Monty](https://github.com/pydantic/monty) — a sandboxed interpreter in a separate
-  worker process with no filesystem or network access. Every source is importable as a module
-  (`import crm, warehouse`), so the agent can fan out with `asyncio.gather`, join and aggregate
-  in code, and return only what matters. Direct `call_tool` remains available.
-* Context given to every run: the flow brief and audience, the project description, the source
-  catalogue, the knowledge base, the insights of the previous run (for continuity) and human
-  feedback on earlier insights.
-* Output is a typed `Report` / `TrainingResult` (validated by pydantic; the model retries on
-  invalid output). Learnings in the output become knowledge proposals.
-
-### The offline demo model
-
-When no provider key is configured, the default model is `demo`: a deterministic stand-in that
-goes through the *real* pipeline — it writes analysis code that runs in the Monty sandbox against
-the demo MCP servers, reads the knowledge base and feedback from its instructions (that is how
-the learning loop is visible offline), and returns a typed report. It only understands the demo
-sources; with your own sources it tells you to configure a model.
+* Built on **pydantic-ai**; the model is any pydantic-ai model id (`anthropic:claude-opus-5-5` by
+  default when `ANTHROPIC_API_KEY` is set, `openai:…`, `google-gla:…`, local models, …),
+  configurable per agent.
+* **Behavior comes from files, capabilities from code.** The code only describes the tools; what
+  an agent does, how it writes and what it must not do comes from its instructions, skills,
+  rules and facts — all editable, all proposable by agents.
+* **Tool groups**, enabled per agent: `sources` (call tools), `code` (Python in a
+  [Monty](https://github.com/pydantic/monty) sandbox, no filesystem or network, sources as
+  modules), `knowledge` (search, read, propose changes), `dashboards` (run dashboards and saved
+  queries), `workspace` (past runs, feedback, test results — for reflection) and `agents` (hand
+  work to another agent and use its output).
+* **Triggers**: cron schedules (UTC), webhooks (`POST /api/hooks/<project>/<agent>?token=…`, the
+  body becomes the input) and other agents (optionally only when they report a finding with a
+  given label).
+* **Control**: per agent and kind of file, a change is `suggest` (you review it),
+  `auto_if_evals` (applied if no test case regresses) or `auto`. Source tools set to *ask* turn
+  into approval requests.
+* **Tests replay recorded data.** Every run records the source calls it made. A test case replays
+  that snapshot with "today" pinned to its date, so the same input gives comparable results
+  across versions of instructions, rules and knowledge. A proposed change is evaluated by running
+  the affected cases with and without it.
 
 ## Configuration
 
@@ -104,9 +118,9 @@ Environment variables (or `.env`):
 
 | Variable | Default | |
 | --- | --- | --- |
-| `OPEN_CHECKER_DATA_DIR` | `data` | SQLite database and wikis |
+| `OPEN_CHECKER_DATA_DIR` | `data` | SQLite database and workspaces |
 | `OPEN_CHECKER_DEFAULT_MODEL` | derived | pydantic-ai model id; else `anthropic:claude-opus-5-5` if `ANTHROPIC_API_KEY`, `openai:gpt-5` if `OPENAI_API_KEY`, else `demo` |
-| `OPEN_CHECKER_SCHEDULER_ENABLED` | `true` | in-process cron for flow schedules (UTC) |
+| `OPEN_CHECKER_SCHEDULER_ENABLED` | `true` | in-process cron for agent schedules (UTC) |
 | `OPEN_CHECKER_CODE_MODE_TIMEOUT_S` | `60` | per code execution |
 | `OPEN_CHECKER_CORS_ORIGINS` | `["http://localhost:5173"]` | for the dev server |
 
@@ -114,18 +128,21 @@ Environment variables (or `.env`):
 
 ```
 src/open_checker/
-  api/            FastAPI app and routes
-  connectors/     MCP, REST and demo connectors behind one interface
-  knowledge/      markdown wiki, revisions, proposals
-  runtime/        agent factory, code-mode sandbox, run / chat execution, tracing
+  api/            FastAPI app and routes (projects, agents & runs, files, dashboards, evals, chat)
+  connectors/     MCP, REST, demo and replay connectors behind one interface, with tool policies
+  knowledge/      workspace file kinds and their validation (defs.py), the versioned store
+  runtime/        agent factory, code-mode sandbox, queries, runs/chat/approvals, evals
   demo/           synthetic dataset, demo MCP servers, offline demo model, seed
-  domain.py       Report / Insight / Block schemas (the agent's output contract)
+  frames.py       data frames: any JSON → typed columns
+  domain.py       what a run outputs (document with panels, findings, data)
+  presets.py      editable starting files for new agents and projects
   models.py       persistence (SQLAlchemy)
   scheduler.py    cron scheduling
 frontend/         React + TypeScript (Vite, Tailwind, TanStack Query)
 tests/            backend tests (pytest) — frontend tests live next to components (vitest)
-docs/             ARCHITECTURE.md, ASSUMPTIONS.md
+docs/             DESIGN-building-blocks.md, ARCHITECTURE.md, ASSUMPTIONS.md
 ```
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for design notes and
-[docs/ASSUMPTIONS.md](docs/ASSUMPTIONS.md) for the decisions made while building the MVP.
+See [docs/DESIGN-building-blocks.md](docs/DESIGN-building-blocks.md) for the why,
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the how and
+[docs/ASSUMPTIONS.md](docs/ASSUMPTIONS.md) for the decisions to review.

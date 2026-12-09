@@ -1,7 +1,7 @@
 import { type ButtonHTMLAttributes, type ReactNode, useEffect } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import type { Health, InsightState, RunStatus, Severity } from './api'
+import type { FindingState, Health, RunStatus } from './api'
 import { cx, shortDate } from './lib'
 
 // ------------------------------------------------------------------ icons
@@ -33,6 +33,14 @@ const ICONS = {
   code: 'M8 8l-4 4 4 4m8-8l4 4-4 4m-5 3l2-14',
   tool: 'M14 6a4 4 0 00-5.3 5L3 16.7 7.3 21l5.7-5.7A4 4 0 0018 10l-3 1-2-2 1-3z',
   clock: 'M12 21a9 9 0 100-18 9 9 0 000 18zm0-13v5l3 2',
+  grid: 'M4 4h7v7H4zM13 4h7v4h-7zM13 10h7v10h-7zM4 13h7v7H4z',
+  bot: 'M12 4v3M7 7h10a3 3 0 013 3v6a3 3 0 01-3 3H7a3 3 0 01-3-3v-6a3 3 0 013-3zm2 5v1m6-1v1m-6 3h6',
+  beaker: 'M9 3h6M10 3v6l-5 9a2 2 0 002 3h10a2 2 0 002-3l-5-9V3M7.5 14h9',
+  shield: 'M12 3l8 3v6c0 4.5-3.4 8.3-8 9-4.6-.7-8-4.5-8-9V6l8-3z',
+  file: 'M6 3h8l4 4v14H6zM14 3v4h4',
+  bolt: 'M13 3L5 14h6l-1 7 8-11h-6l1-7z',
+  inbox: 'M4 13l3-8h10l3 8v6H4v-6zm0 0h5l1 2h4l1-2h5',
+  comment: 'M4 5h16v11h-7l-5 4v-4H4V5zm4 4h8m-8 3h5',
 } as const
 
 export type IconName = keyof typeof ICONS
@@ -85,30 +93,28 @@ export function HealthDot({ health }: { health: Health }) {
   return <span className={cx('inline-block size-2 rounded-full', (HEALTH[health] ?? HEALTH.unknown).dot)} />
 }
 
-const SEVERITY: Record<Severity, { cls: string; icon: IconName }> = {
-  critical: { cls: 'bg-critical text-white', icon: 'alert' },
-  high: { cls: 'bg-red-100 text-critical-ink', icon: 'alert' },
-  medium: { cls: 'bg-orange-100 text-serious-ink', icon: 'eye' },
-  low: { cls: 'bg-amber-50 text-warning-ink', icon: 'eye' },
-  info: { cls: 'bg-stone-100 text-stone-600', icon: 'question' },
+const LABEL_STYLE: Record<string, string> = {
+  critical: 'bg-critical text-white',
+  high: 'bg-red-100 text-critical-ink',
+  medium: 'bg-orange-100 text-serious-ink',
+  low: 'bg-amber-50 text-warning-ink',
+  info: 'bg-stone-100 text-stone-600',
 }
 
-export function SeverityBadge({ severity }: { severity: Severity }) {
-  const s = SEVERITY[severity] ?? SEVERITY.info
-  return (
-    <span
-      className={cx(
-        'inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-semibold uppercase tracking-wide',
-        s.cls,
-      )}
-    >
-      <Icon name={s.icon} className="size-3" />
-      {severity}
-    </span>
-  )
+/** A free-form label; the conventional severity words get severity styling (with an icon, never color alone). */
+export function LabelChip({ label }: { label: string }) {
+  const sev = LABEL_STYLE[label.toLowerCase()]
+  if (sev)
+    return (
+      <span className={cx('inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-semibold uppercase tracking-wide', sev)}>
+        <Icon name={label === 'critical' || label === 'high' ? 'alert' : label === 'info' ? 'question' : 'eye'} className="size-3" />
+        {label}
+      </span>
+    )
+  return <span className="rounded-md bg-stone-100 px-1.5 py-0.5 text-[11px] font-medium text-stone-600">{label}</span>
 }
 
-export function StateChip({ state, since }: { state: InsightState; since?: string }) {
+export function StateChip({ state, since }: { state: FindingState; since?: string }) {
   if (state === 'new')
     return <span className="rounded-md bg-sky-100 px-1.5 py-0.5 text-[11px] font-semibold text-sky-800">NEW</span>
   if (state === 'resolved')

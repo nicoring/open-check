@@ -2,7 +2,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { api } from '../api'
-import { Button, Card, EmptyState, ErrorNote, Field, HealthBadge, Loading, Modal } from '../ui'
+import { Button, Card, EmptyState, ErrorNote, Field, Loading, Modal } from '../ui'
 import { DemoBanner } from './Layout'
 import { inputCls, relTime } from '../lib'
 
@@ -29,10 +29,10 @@ export function ProjectsPage() {
               <img src="/favicon.svg" alt="" className="size-7" />
               <span className="text-lg font-semibold tracking-tight">open-checker</span>
             </div>
-            <h1 className="text-3xl font-semibold tracking-tight">Your daily checks, done by agents.</h1>
+            <h1 className="text-3xl font-semibold tracking-tight">Agents for your data, built from simple blocks.</h1>
             <p className="mt-2 max-w-2xl text-stone-600">
-              Agents go through your warehouse, analytics, support and observability tools, combine what they see, and hand you a short
-              briefing of what actually needs attention.
+              Connect sources, build dashboards, and define agents as plain files — instructions, playbooks, rules and tests. They check, explore and
+              report; you steer them with comments and corrections, and decide what they may change on their own.
             </p>
           </div>
           <div className="flex gap-2">
@@ -59,8 +59,8 @@ export function ProjectsPage() {
               </Button>
             }
           >
-            The demo is a fictional B2B SaaS with six customers across five systems — with a few problems planted that only show up when
-            you combine the sources.
+            The demo is a fictional B2B SaaS with six customers across five systems — with agents, dashboards and tests set up, and a few problems
+            planted that only show up when you combine the sources.
           </EmptyState>
         ) : (
           <div className="grid gap-4 md:grid-cols-2">
@@ -69,14 +69,14 @@ export function ProjectsPage() {
                 <Card className="h-full p-5 transition-shadow hover:shadow-md">
                   <div className="mb-2 flex items-start justify-between gap-3">
                     <h2 className="text-lg font-semibold">{p.name}</h2>
-                    {p.health ? <HealthBadge health={p.health} /> : null}
+                    {p.open_findings ? <span className="rounded-full bg-stone-100 px-2 py-0.5 text-xs text-stone-600">{p.open_findings} open findings</span> : null}
                   </div>
-                  <p className="line-clamp-2 text-sm text-stone-600">{p.headline ?? p.description ?? 'No runs yet.'}</p>
+                  <p className="line-clamp-2 text-sm text-stone-600">{p.description || 'No description.'}</p>
                   <div className="mt-4 flex flex-wrap gap-x-4 gap-y-1 text-xs text-stone-500">
-                    <span>{p.flow_count} flows</span>
+                    <span>{p.agent_count} agents</span>
                     <span>{p.connector_count} sources</span>
-                    {p.last_run_at ? <span>last check {relTime(p.last_run_at)}</span> : null}
-                    {p.pending_proposals ? <span className="font-medium text-sky-700">{p.pending_proposals} knowledge updates to review</span> : null}
+                    {p.last_run_at ? <span>last run {relTime(p.last_run_at)}</span> : null}
+                    {p.pending_reviews ? <span className="font-medium text-sky-700">{p.pending_reviews} to review</span> : null}
                   </div>
                 </Card>
               </Link>
@@ -114,7 +114,7 @@ function NewProjectModal({ open, onClose }: { open: boolean; onClose: () => void
         <Field label="Name">
           <input className={inputCls} value={name} onChange={(e) => setName(e.target.value)} autoFocus required placeholder="e.g. Checkout product" />
         </Field>
-        <Field label="What is this about?" hint="Context for the agents: the product, the customers, what matters. You can refine it later in the knowledge base.">
+        <Field label="What is this about?" hint="Context for the agents: the product, the customers, what matters. You can refine it later in the workspace.">
           <textarea className={inputCls} rows={4} value={description} onChange={(e) => setDescription(e.target.value)} />
         </Field>
         <ErrorNote error={m.error} />

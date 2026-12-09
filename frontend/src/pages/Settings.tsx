@@ -19,9 +19,8 @@ function SettingsForm({ project }: { project: Project }) {
   const nav = useNavigate()
   const [name, setName] = useState(project.name)
   const [description, setDescription] = useState(project.description)
-  const [autoApply, setAutoApply] = useState(project.auto_apply_learnings)
   const save = useMutation({
-    mutationFn: () => api.updateProject(pid, { name, description, auto_apply_learnings: autoApply }),
+    mutationFn: () => api.updateProject(pid, { name, description }),
     onSuccess: () => void qc.invalidateQueries(),
   })
   const del = useMutation({
@@ -48,10 +47,6 @@ function SettingsForm({ project }: { project: Project }) {
           <Field label="Description" hint="Given to every agent in this project as context.">
             <textarea className={inputCls} rows={4} value={description} onChange={(e) => setDescription(e.target.value)} />
           </Field>
-          <label className="flex items-center gap-2 text-sm">
-            <input type="checkbox" checked={autoApply} onChange={(e) => setAutoApply(e.target.checked)} />
-            Apply agent learnings to the knowledge base without review
-          </label>
           <ErrorNote error={save.error} />
           <div className="flex items-center justify-end gap-3">
             {save.isSuccess ? <span className="text-sm text-good-ink">Saved.</span> : null}
@@ -61,10 +56,21 @@ function SettingsForm({ project }: { project: Project }) {
           </div>
         </form>
       </Card>
+      <Card className="mt-6 space-y-2 p-6">
+        <h3 className="font-semibold">Webhooks</h3>
+        <p className="text-sm text-stone-600">
+          Agents with a webhook trigger start when something POSTs to their URL; the request body becomes the run’s input. Give each agent the trigger in its
+          settings.
+        </p>
+        <code className="block rounded bg-stone-100 p-2 font-mono text-xs break-all">
+          {window.location.origin}/api/hooks/{project.slug}/&lt;agent&gt;?token={project.webhook_token}
+        </code>
+        <p className="text-xs text-stone-500">Anyone with the token can start these agents. Treat it like a password.</p>
+      </Card>
       <Card className="mt-6 flex items-center justify-between gap-4 p-6">
         <div>
           <h3 className="font-semibold">Delete project</h3>
-          <p className="text-sm text-stone-600">Deletes flows, runs and conversations. Wiki files stay on disk.</p>
+          <p className="text-sm text-stone-600">Deletes the project with its agents, runs, conversations and workspace files.</p>
         </div>
         <Button variant="danger" loading={del.isPending} onClick={() => confirm('Delete this project permanently?') && del.mutate()}>
           Delete

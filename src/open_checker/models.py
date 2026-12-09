@@ -1,7 +1,13 @@
-"""Persistence models."""
+"""Persistence models.
+
+Definitions (agents, playbooks, rules, facts, dashboards, eval cases) are *files* in the
+project's workspace (see :mod:`open_checker.knowledge.store`). The database holds what happens:
+runs, findings, conversations, comments, proposals, revisions, snapshots and eval results.
+"""
 
 from __future__ import annotations
 
+import secrets
 from datetime import datetime
 from typing import Any
 
@@ -18,11 +24,10 @@ class Project(Base):
     slug: Mapped[str] = mapped_column(String(80), unique=True)
     name: Mapped[str] = mapped_column(String(200))
     description: Mapped[str] = mapped_column(Text, default="")
-    auto_apply_learnings: Mapped[bool] = mapped_column(default=False)
+    webhook_token: Mapped[str] = mapped_column(String(64), default=lambda: secrets.token_urlsafe(24))
     created_at: Mapped[datetime] = mapped_column(default=utcnow)
 
     connectors: Mapped[list[Connector]] = relationship(back_populates="project", cascade="all, delete-orphan")
-    flows: Mapped[list[Flow]] = relationship(back_populates="project", cascade="all, delete-orphan")
 
 
 class Connector(Base):
@@ -37,151 +42,250 @@ class Connector(Base):
     kind: Mapped[str] = mapped_column(String(16))
     description: Mapped[str] = mapped_column(Text, default="")
     config: Mapped[dict[str, Any]] = mapped_column(default=dict)
+    tool_policy: Mapped[dict[str, Any]] = mapped_column(default=dict)
+    """Per-tool permission: ``allow`` (default), ``ask`` (a human approves each call) or ``block``."""
     enabled: Mapped[bool] = mapped_column(default=True)
     created_at: Mapped[datetime] = mapped_column(default=utcnow)
 
     project: Mapped[Project] = relationship(back_populates="connectors")
 
 
-class Flow(Base):
-    __tablename__ = "flows"
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"))
-    name: Mapped[str] = mapped_column(String(200))
-    description: Mapped[str] = mapped_column(Text, default="")
-    instructions: Mapped[str] = mapped_column(Text, default="")
-    audience: Mapped[str] = mapped_column(String(200), default="")
-    connector_ids: Mapped[list[Any]] = mapped_column(default=list)
-    """Connectors this flow may use. Empty list means: all connectors of the project."""
-    schedule: Mapped[str | None] = mapped_column(String(100), default=None)
-    """Cron expression (5 fields), or ``None`` for manual only."""
-    model: Mapped[str | None] = mapped_column(String(200), default=None)
-    code_mode: Mapped[bool] = mapped_column(default=True)
-    enabled: Mapped[bool] = mapped_column(default=True)
-    created_at: Mapped[datetime] = mapped_column(default=utcnow)
-
-    project: Mapped[Project] = relationship(back_populates="flows")
-
-
 class Run(Base):
+    """One execution of an agent (scheduled, manual, webhook, chained or as an eval case)."""
+
     __tablename__ = "runs"
-    __table_args__ = (Index("ix_runs_flow_started", "flow_id", "created_at"),)
+    __table_args__ = (Index("ix_runs_agent", "project_id", "agent", "created_at"),)
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    flow_id: Mapped[int] = mapped_column(ForeignKey("flows.id", ondelete="CASCADE"))
     project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"))
-    kind: Mapped[str] = mapped_column(String(16), default="check")  # check | training
-    trigger: Mapped[str] = mapped_column(String(16), default="manual")  # manual | schedule
+    agent: Mapped[str] = mapped_column(String(120))
+    """Slug of the agent definition (``agents/<slug>.md``)."""
+    agent_name: Mapped[str] = mapped_column(String(200), default="")
+    trigger: Mapped[str] = mapped_column(String(32), default="manual")
+    """manual | schedule | webhook | agent | eval"""
+    input: Mapped[str] = mapped_column(Text, default="")
     status: Mapped[str] = mapped_column(String(16), default="queued")
+    """queued | running | succeeded | failed"""
     model: Mapped[str] = mapped_column(String(200), default="")
+    document: Mapped[str | None] = mapped_column(Text, default=None)
+    data: Mapped[dict[str, Any] | None] = mapped_column(default=None)
+    """Structured output when the agent declares an output schema."""
+    panels: Mapped[list[Any]] = mapped_column(default=list)
+    """Resolved panels embedded in the document: ``[{spec, frames, error}]``, in document order."""
+    usage: Mapped[dict[str, Any]] = mapped_column(default=dict)
+    error: Mapped[str | None] = mapped_column(Text, default=None)
+    parent_run_id: Mapped[int | None] = mapped_column(
+        ForeignKey("runs.id", ondelete="SET NULL"), default=None
+    )
+    eval_run_id: Mapped[int | None] = mapped_column(
+        ForeignKey("eval_runs.id", ondelete="CASCADE"), default=None
+    )
     created_at: Mapped[datetime] = mapped_column(default=utcnow)
     started_at: Mapped[datetime | None] = mapped_column(default=None)
     finished_at: Mapped[datetime | None] = mapped_column(default=None)
-    error: Mapped[str | None] = mapped_column(Text, default=None)
-    report: Mapped[dict[str, Any] | None] = mapped_column(default=None)
-    training: Mapped[dict[str, Any] | None] = mapped_column(default=None)
-    usage: Mapped[dict[str, Any]] = mapped_column(default=dict)
-    guidance: Mapped[str] = mapped_column(Text, default="")
-    """Extra instructions given by the user for this particular run (e.g. a training focus)."""
+
+    events: Mapped[list[RunEvent]] = relationship(
+        back_populates="run", cascade="all, delete-orphan", order_by="RunEvent.id"
+    )
 
 
 class RunEvent(Base):
-    """One step of a run's trace (tool call, code execution, note, error)."""
+    """A step in a run's trace: a tool call, a code execution, a knowledge lookup, a note."""
 
     __tablename__ = "run_events"
 
     id: Mapped[int] = mapped_column(primary_key=True)
     run_id: Mapped[int] = mapped_column(ForeignKey("runs.id", ondelete="CASCADE"), index=True)
-    ts: Mapped[datetime] = mapped_column(default=utcnow)
-    type: Mapped[str] = mapped_column(String(32))
+    type: Mapped[str] = mapped_column(String(16))
     title: Mapped[str] = mapped_column(String(500))
     data: Mapped[dict[str, Any]] = mapped_column(default=dict)
     duration_ms: Mapped[int | None] = mapped_column(default=None)
     ok: Mapped[bool] = mapped_column(default=True)
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+
+    run: Mapped[Run] = relationship(back_populates="events")
 
 
-class InsightRecord(Base):
-    """An insight as reported by one run, with its lifecycle state and user feedback."""
+class Snapshot(Base):
+    """Everything an agent read from its sources during a run, so the run can be replayed (evals)."""
 
-    __tablename__ = "insights"
-    __table_args__ = (Index("ix_insights_flow_key", "flow_id", "key"),)
+    __tablename__ = "snapshots"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"))
+    run_id: Mapped[int | None] = mapped_column(ForeignKey("runs.id", ondelete="SET NULL"), default=None)
+    taken_on: Mapped[str] = mapped_column(String(10))
+    """ISO date the data was recorded; replays run with this as "today"."""
+    catalog: Mapped[dict[str, Any]] = mapped_column(default=dict)
+    """``{source: {description, tools: [{name, description, parameters}]}}``"""
+    calls: Mapped[list[Any]] = mapped_column(default=list)
+    """``[{source, tool, args, result}]``"""
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+
+
+class Finding(Base):
+    """A trackable item an agent reported, with continuity across runs via its ``key``."""
+
+    __tablename__ = "findings"
+    __table_args__ = (Index("ix_findings_agent_key", "project_id", "agent", "key"),)
 
     id: Mapped[int] = mapped_column(primary_key=True)
     run_id: Mapped[int] = mapped_column(ForeignKey("runs.id", ondelete="CASCADE"), index=True)
-    flow_id: Mapped[int] = mapped_column(ForeignKey("flows.id", ondelete="CASCADE"))
     project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"))
+    agent: Mapped[str] = mapped_column(String(120))
     key: Mapped[str] = mapped_column(String(200))
-    state: Mapped[str] = mapped_column(String(16))  # new | ongoing | resolved
-    severity: Mapped[str] = mapped_column(String(16))
+    position: Mapped[int] = mapped_column(default=0)
+    state: Mapped[str] = mapped_column(String(16))
+    """new | ongoing | resolved"""
     title: Mapped[str] = mapped_column(String(500))
+    labels: Mapped[list[Any]] = mapped_column(default=list)
     entity: Mapped[str | None] = mapped_column(String(200), default=None)
     data: Mapped[dict[str, Any]] = mapped_column(default=dict)
     first_seen_at: Mapped[datetime] = mapped_column(default=utcnow)
-    created_at: Mapped[datetime] = mapped_column(default=utcnow)
-    feedback: Mapped[str | None] = mapped_column(String(32), default=None)
+    feedback: Mapped[str | None] = mapped_column(String(16), default=None)
+    """useful | not_useful"""
     feedback_note: Mapped[str | None] = mapped_column(Text, default=None)
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+
+
+class Comment(Base):
+    """Feedback on anything: a run, a passage of its document, a finding, a trace step, a proposal."""
+
+    __tablename__ = "comments"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"))
+    target_type: Mapped[str] = mapped_column(String(16))
+    """run | finding | event | proposal | page"""
+    target_id: Mapped[str] = mapped_column(String(300))
+    run_id: Mapped[int | None] = mapped_column(ForeignKey("runs.id", ondelete="CASCADE"), default=None)
+    agent: Mapped[str | None] = mapped_column(String(120), default=None)
+    quote: Mapped[str] = mapped_column(Text, default="")
+    """The passage the comment refers to (selected text)."""
+    body: Mapped[str] = mapped_column(Text)
+    kind: Mapped[str] = mapped_column(String(16), default="note")
+    """question (opens a conversation) | correction (turned into proposals) | note"""
+    conversation_id: Mapped[int | None] = mapped_column(
+        ForeignKey("conversations.id", ondelete="SET NULL"), default=None
+    )
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
 
 
 class Conversation(Base):
-    """A drill-down conversation with an agent, optionally anchored on a run / insight."""
-
     __tablename__ = "conversations"
 
     id: Mapped[int] = mapped_column(primary_key=True)
     project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"))
-    flow_id: Mapped[int | None] = mapped_column(ForeignKey("flows.id", ondelete="SET NULL"))
-    run_id: Mapped[int | None] = mapped_column(ForeignKey("runs.id", ondelete="SET NULL"))
-    insight_key: Mapped[str | None] = mapped_column(String(200), default=None)
-    title: Mapped[str] = mapped_column(String(500), default="Conversation")
+    agent: Mapped[str] = mapped_column(String(120))
+    run_id: Mapped[int | None] = mapped_column(ForeignKey("runs.id", ondelete="SET NULL"), default=None)
+    finding_key: Mapped[str | None] = mapped_column(String(200), default=None)
+    title: Mapped[str] = mapped_column(String(300), default="New conversation")
     history: Mapped[list[Any]] = mapped_column(default=list)
-    """pydantic-ai message history (JSON), so the agent keeps full context across turns."""
+    """pydantic-ai message history (JSON), so follow-ups keep full context."""
     created_at: Mapped[datetime] = mapped_column(default=utcnow)
+
+    messages: Mapped[list[ChatMessage]] = relationship(
+        back_populates="conversation", cascade="all, delete-orphan", order_by="ChatMessage.id"
+    )
 
 
 class ChatMessage(Base):
     __tablename__ = "chat_messages"
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    conversation_id: Mapped[int] = mapped_column(
-        ForeignKey("conversations.id", ondelete="CASCADE"), index=True
-    )
-    role: Mapped[str] = mapped_column(String(16))  # user | assistant
-    content: Mapped[str] = mapped_column(Text)
+    conversation_id: Mapped[int] = mapped_column(ForeignKey("conversations.id", ondelete="CASCADE"))
+    role: Mapped[str] = mapped_column(String(16))
+    content: Mapped[str] = mapped_column(Text, default="")
     steps: Mapped[list[Any]] = mapped_column(default=list)
-    status: Mapped[str] = mapped_column(String(16), default="done")  # pending | done | error
+    status: Mapped[str] = mapped_column(String(16), default="done")
+    """pending | done | error"""
     created_at: Mapped[datetime] = mapped_column(default=utcnow)
 
+    conversation: Mapped[Conversation] = relationship(back_populates="messages")
 
-class WikiProposal(Base):
-    """A proposed change to the knowledge base, waiting for human review."""
 
-    __tablename__ = "wiki_proposals"
+class Proposal(Base):
+    """A change to a workspace file suggested by an agent, waiting for review (or auto-applied)."""
+
+    __tablename__ = "proposals"
 
     id: Mapped[int] = mapped_column(primary_key=True)
     project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"))
-    page: Mapped[str] = mapped_column(String(300))
-    title: Mapped[str] = mapped_column(String(300))
+    path: Mapped[str] = mapped_column(String(300))
+    mode: Mapped[str] = mapped_column(String(16), default="append")
+    """append (add a note to a page) | replace (new full content)"""
     content: Mapped[str] = mapped_column(Text)
     reason: Mapped[str] = mapped_column(Text, default="")
-    source: Mapped[str] = mapped_column(String(32))  # run | training | feedback | chat
-    source_ref: Mapped[str | None] = mapped_column(String(100), default=None)
+    source: Mapped[str] = mapped_column(String(32))
+    """run | chat | comment | user"""
+    source_ref: Mapped[str | None] = mapped_column(String(64), default=None)
+    agent: Mapped[str | None] = mapped_column(String(120), default=None)
     status: Mapped[str] = mapped_column(String(16), default="pending")
+    """pending | accepted | rejected"""
+    resolution: Mapped[str | None] = mapped_column(String(200), default=None)
+    """How it was resolved, e.g. 'auto-applied (policy)', 'auto-applied (evals passed)'."""
+    eval_run_id: Mapped[int | None] = mapped_column(
+        ForeignKey("eval_runs.id", ondelete="SET NULL"), default=None
+    )
     created_at: Mapped[datetime] = mapped_column(default=utcnow)
     resolved_at: Mapped[datetime | None] = mapped_column(default=None)
 
 
-class WikiRevision(Base):
-    """Every change to a wiki page, so any change can be reviewed and reverted."""
+class Revision(Base):
+    """Every change to a workspace file, by a human or an agent: history and undo."""
 
-    __tablename__ = "wiki_revisions"
+    __tablename__ = "revisions"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    path: Mapped[str] = mapped_column(String(300))
+    previous: Mapped[str | None] = mapped_column(Text, default=None)
+    content: Mapped[str | None] = mapped_column(Text, default=None)
+    """``None`` when the file was deleted."""
+    author: Mapped[str] = mapped_column(String(64))
+    reason: Mapped[str] = mapped_column(Text, default="")
+    proposal_id: Mapped[int | None] = mapped_column(
+        ForeignKey("proposals.id", ondelete="SET NULL"), default=None
+    )
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+
+
+class EvalRun(Base):
+    """Running a set of eval cases, optionally comparing the current files with a proposal."""
+
+    __tablename__ = "eval_runs"
 
     id: Mapped[int] = mapped_column(primary_key=True)
     project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"))
-    page: Mapped[str] = mapped_column(String(300), index=True)
-    previous: Mapped[str | None] = mapped_column(Text, default=None)
-    content: Mapped[str | None] = mapped_column(Text, default=None)  # None = deleted
-    author: Mapped[str] = mapped_column(String(32))  # user | agent
-    reason: Mapped[str] = mapped_column(Text, default="")
     proposal_id: Mapped[int | None] = mapped_column(default=None)
+    cases: Mapped[list[Any]] = mapped_column(default=list)
+    """Case paths included."""
+    status: Mapped[str] = mapped_column(String(16), default="queued")
+    """queued | running | done | failed"""
+    results: Mapped[list[Any]] = mapped_column(default=list)
+    """``[{case, variant: 'current'|'proposed', run_id, passed, checks: [...]}]``"""
+    summary: Mapped[dict[str, Any]] = mapped_column(default=dict)
+    error: Mapped[str | None] = mapped_column(Text, default=None)
     created_at: Mapped[datetime] = mapped_column(default=utcnow)
+    finished_at: Mapped[datetime | None] = mapped_column(default=None)
+
+
+class ActionRequest(Base):
+    """A tool call an agent wanted to make on a tool whose policy is ``ask``."""
+
+    __tablename__ = "action_requests"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"))
+    run_id: Mapped[int | None] = mapped_column(ForeignKey("runs.id", ondelete="SET NULL"), default=None)
+    agent: Mapped[str | None] = mapped_column(String(120), default=None)
+    source: Mapped[str] = mapped_column(String(64))
+    tool: Mapped[str] = mapped_column(String(200))
+    args: Mapped[dict[str, Any]] = mapped_column(default=dict)
+    reason: Mapped[str] = mapped_column(Text, default="")
+    status: Mapped[str] = mapped_column(String(16), default="pending")
+    """pending | approved | rejected | failed"""
+    result: Mapped[dict[str, Any] | None] = mapped_column(default=None)
+    """``{"value": ...}`` or ``{"error": ...}`` once executed."""
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+    resolved_at: Mapped[datetime | None] = mapped_column(default=None)

@@ -1,4 +1,4 @@
-import type { Step } from './api'
+import type { Finding, Step } from './api'
 
 export function cx(...classes: (string | false | null | undefined)[]) {
   return classes.filter(Boolean).join(' ')
@@ -50,4 +50,37 @@ export function stepSummary(steps: Step[]): string {
   if (code) parts.push(`${code} code run${code === 1 ? '' : 's'}`)
   if (ms) parts.push(`${ms} ms`)
   return parts.join(' · ') || `${steps.length} steps`
+}
+
+/** Split a run document into markdown and the ```panel blocks it embeds (in order). */
+export function splitDocument(doc: string): ({ kind: 'md'; text: string } | { kind: 'panel'; index: number })[] {
+  const out: ({ kind: 'md'; text: string } | { kind: 'panel'; index: number })[] = []
+  const re = /```panel[ \t]*\n[\s\S]*?\n```/g
+  let last = 0
+  let index = 0
+  for (const m of doc.matchAll(re)) {
+    const text = doc.slice(last, m.index)
+    if (text.trim()) out.push({ kind: 'md', text })
+    out.push({ kind: 'panel', index: index++ })
+    last = (m.index ?? 0) + m[0].length
+  }
+  const rest = doc.slice(last)
+  if (rest.trim()) out.push({ kind: 'md', text: rest })
+  return out
+}
+
+export function slugify(s: string): string {
+  return s
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 60)
+}
+
+const RANK: Record<string, number> = { critical: 0, high: 1, medium: 2, low: 3, info: 4 }
+
+/** Sort key for findings: severity-like labels first, resolved ones last. */
+export function findingRank(f: Finding): number {
+  const r = Math.min(...f.labels.map((l) => RANK[l.toLowerCase()] ?? 5), 5)
+  return (f.state === 'resolved' ? 10 : 0) + r
 }

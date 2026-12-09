@@ -3,87 +3,126 @@
 ## Overview
 
 ```
-┌────────────────────── React UI (frontend/) ──────────────────────┐
-│ Briefing · Flows (report/history/train/settings) · Ask · Knowledge │
-│ (review queue, history) · Runs (monitor) · Sources                 │
-└──────────────────────────────┬────────────────────────────────────┘
-                               │ JSON over HTTP (/api), polling for live state
-┌──────────────────────────────▼────────────────────────────────────┐
-│ FastAPI (api/)                                                     │
-│   routes_projects · routes_flows · routes_wiki · routes_chat       │
-├────────────────────────────────────────────────────────────────────┤
-│ Runtime (runtime/runner.py)        FlowScheduler (APScheduler cron) │
-│   start_run / execute_run           → runtime.start_run(...)        │
-│   send_message / _answer                                            │
-│        │                                                            │
-│        ├─ ConnectorSet  ── MCPConnector ── MCP server (URL / stdio)  │
-│        │   (connectors/)  └ HTTPConnector ─ REST API                │
-│        │                  └ demo ─ in-process FastMCP servers       │
-│        ├─ CodeSandbox (Monty pool, one session per run)             │
-│        ├─ Wiki (knowledge/) ─ markdown files + revisions/proposals  │
-│        └─ pydantic-ai Agent (runtime/agent.py)                      │
-│             tools: run_code · call_tool · wiki_search · wiki_read · │
-│                    remember (chat)                                  │
-│             output: Report | TrainingResult | str (chat)            │
-├────────────────────────────────────────────────────────────────────┤
-│ SQLite (models.py): projects, connectors, flows, runs, run_events, │
-│ insights, conversations, chat_messages, wiki_proposals,            │
-│ wiki_revisions                                                     │
-└────────────────────────────────────────────────────────────────────┘
+┌──────────────────────────── React UI (frontend/) ─────────────────────────────┐
+│ Home · Agents (output/runs/tests/configure) · Run (document, comments, trace) │
+│ Dashboards (variables, panel & query editor) · Ask · Review · Workspace       │
+│ Tests · Activity · Sources (tool permissions) · Settings                      │
+└───────────────────────────────────┬───────────────────────────────────────────┘
+                                    │ JSON over HTTP (/api), polling for live state
+┌───────────────────────────────────▼───────────────────────────────────────────┐
+│ FastAPI (api/): routes_projects · routes_agents · routes_files ·              │
+│                 routes_dashboards · routes_evals · routes_chat                │
+├───────────────────────────────────────────────────────────────────────────────┤
+│ Runtime (runtime/runner.py)                    AgentScheduler (cron, UTC)      │
+│   start_run → execute_run → _run_agent → _finish_run → _chain (triggers)      │
+│   send_message · add_comment · request_approval · on_proposal (policy)        │
+│   evals.start_eval (replay, current vs proposed)                              │
+│        │                                                                       │
+│        ├─ ConnectorSet (connectors/) ── MCP · HTTP · demo · ReplayConnector    │
+│        │     tool policies (allow/ask/block), records every call               │
+│        ├─ QueryContext (runtime/queries.py) ── queries → frames, dashboards    │
+│        ├─ CodeSandbox (runtime/codemode.py) ── Monty, sources as modules       │
+│        ├─ Store (knowledge/store.py) ── workspace files, revisions, proposals  │
+│        └─ pydantic-ai Agent (runtime/agent.py) ── tool groups, output model    │
+├───────────────────────────────────────────────────────────────────────────────┤
+│ SQLite (models.py): projects, connectors, runs, run_events, snapshots,        │
+│ findings, comments, conversations, chat_messages, proposals, revisions,       │
+│ eval_runs, action_requests                                                    │
+│ Files: data/projects/<slug>/{agents,playbooks,rules,dashboards,queries,evals}/ │
+└───────────────────────────────────────────────────────────────────────────────┘
 ```
 
-## A check run, step by step
+## Files are the definitions, the database is the history
 
-1. `POST /api/flows/{id}/runs` (or the cron trigger) creates a `Run` row (`queued`) and
-   schedules `execute_run` on the runtime's event loop (thread-safe, since sync FastAPI
-   handlers run in a worker thread).
-2. The flow's enabled connectors are opened as a `ConnectorSet`. Failures are recorded, not
-   fatal. Tool catalogues are listed once.
-3. Instructions are assembled (`build_instructions`): role for the mode, date, project and flow
-   brief, audience, run guidance, the source catalogue, the code-mode API (rendered as Python
-   signatures), the knowledge base, previous open insights and human feedback, and the report
-   writing guide.
-4. The pydantic-ai agent runs with `output_type=Report`. Every tool call, code execution and
-   knowledge lookup goes through a `Recorder` that persists `RunEvent`s immediately, so the UI
-   can show live progress.
-5. On success: learnings → `WikiProposal`s; the report is stored; insights are diffed against
-   the previous successful run of the flow → `InsightRecord`s with state new / ongoing /
-   resolved (resolved ones are copied forward so the UI can show what went away).
+Everything that defines *behavior* is a text file in the project's workspace, with its kind
+given by the folder (`knowledge/defs.py`): agents, playbooks, rules, facts, dashboards, saved
+queries and test cases. Everything that *happened* is in SQLite: runs, events, findings,
+comments, conversations, snapshots, proposals, revisions, eval runs and approvals.
+
+`Store` is the only writer of files. Every write validates the file for its kind (an agent
+must parse, a dashboard's panels must be valid, a rule needs a body, …) and records a
+`Revision` (before / after, author, reason, proposal). Agents never write directly; they
+`propose_change`, the proposal is applied to a copy and validated before it is queued, and
+`Runtime.on_proposal` applies the proposing agent's policy for that kind of file. An agent can
+only auto-apply changes to its *own* definition file, never to another agent's.
+
+`Store.with_overrides` gives a read-only view of the workspace with some files replaced. Evals
+use it to run "the proposed version" without touching disk.
+
+## A run, step by step
+
+1. A trigger (UI, cron, webhook, another agent's run, or an eval) calls `start_run`, which
+   creates a `Run` (`queued`) and schedules `execute_run` on the runtime's event loop.
+2. `_run_agent` loads the agent definition, opens its sources as a `ConnectorSet` (or, for a
+   replayed eval, wraps them in `ReplayConnector`s), a `QueryContext` and a `CodeSandbox`
+   (sources and `dashboards` as importable modules).
+3. `build_instructions` assembles: the mechanics (what the tools do — code, not behavior), the
+   date, the project, active rules, the agent's instructions, its skills, an index of other
+   playbooks, the source catalogue and code-mode API, the dashboards, facts, and the run
+   context (input, previous findings with feedback, recent comments).
+4. The pydantic-ai agent runs with an output model derived from the agent's `output` spec: a
+   markdown `document` with ```panel YAML blocks, plus `findings` and/or `data` if enabled. An
+   output validator checks the panels and the schema and sends problems back to the model.
+5. Each tool call, code execution, knowledge lookup, dashboard run and hand-over is recorded as
+   a `RunEvent` as it happens (the UI polls them).
+6. `_finish_run` resolves the document's panels (runs their queries, stores the frames on the
+   run), records findings against the previous run of the same agent (new / ongoing /
+   resolved), stores a `Snapshot` of the source calls, and `_chain` starts agents whose
+   `agent` trigger matches (depth-limited).
+
+## Queries, frames, panels
+
+`frames.to_frames` turns any JSON result into frames: typed columns (`time`, `number`,
+`string`, `boolean`, `other`). Records, objects of lists, objects that wrap lists of records,
+single objects and scalars all have a defined shape, so a visualization never needs to know
+which source produced the data. A query is a source tool call, sandboxed Python, or a
+reference to a saved query; `${var}` is interpolated (a whole-string reference keeps the
+variable's type). Visualizations are rendered client-side from frames
+(`frontend/src/frames.ts`, `components/panels.tsx`).
 
 ## Code mode
 
-`CodeSandbox` exposes each connector as an `ExternalModule` whose attributes are async host
-functions. Code runs in a Monty worker subprocess; the host function call suspends the
-sandbox, the runtime performs the real call (MCP / HTTP), records it, and resumes. Variables
-persist within a run. Timeouts or crashes discard the session; the next call gets a fresh one.
+`CodeSandbox` exposes each source as an `ExternalModule` of async host functions. Code runs in
+a Monty worker subprocess; a host call suspends the sandbox, the runtime performs the real call
+(through the same `ConnectorSet`, so policies apply and calls are recorded), and resumes. One
+snippet runs at a time per session, so parallel tool calls from the model queue up. A tool set
+to *ask* raises inside the sandbox after creating an approval request, and the model is told so.
 
-Why: a check across N customers × M systems would otherwise need N×M model round-trips, each
-dumping raw rows into context. In code mode the model writes one fan-out + aggregation script
-and sees a compact result — faster, cheaper, and more reliable at combining sources.
+## Evals
 
-## Learning loop
+A test case names an agent (its folder), an input, a snapshot and expectations. `start_eval`
+runs each case as a `Run` with `trigger="eval"` and `dry_run` (no proposals, approvals or
+child runs are written), replaying the snapshot with "today" pinned to its date. `grade`
+checks the expectations deterministically; `judge` expectations use a model and are skipped
+with the demo model. For a proposal, the affected cases run twice — with the current workspace
+and with the change overlaid — and the summary lists regressions and improvements. With an
+`auto_if_evals` policy, the proposal is accepted only if cases cover it and none regresses.
+
+## Feedback
 
 ```
-training run ─┐
-run learnings ─┼─► WikiProposal (pending) ──review──► wiki page (markdown) ──► next run's context
-feedback note ─┤                     └─ auto-apply (opt-in)
-chat remember ─┘
-feedback verdict + note ───────────────────────────────────────────────────► next run's context
+comment (question) ──────────► conversation with the agent ──► answer
+comment (correction) ────────► conversation ──► propose_change (rule / fact / playbook) ─┐
+finding: not useful + reason ─► correction comment ───────────────────────────────────────┤
+agent run / reflection agent ─► propose_change ────────────────────────────────────────────┤
+                                                                                           ▼
+                         policy: suggest → Review · auto_if_evals → test replay · auto → applied
 ```
 
-Everything the agent writes is reviewable and reversible (`WikiRevision` with before/after).
+Feedback and comments also reach the next run directly through its context, so they have an
+effect before anything is reviewed.
 
 ## Extending
 
 * **New source type**: implement `connectors.base.Connector` (`list_tools`, `call`, optional
   async context) and register it in `connectors/registry.py`.
-* **New view type**: add a block model to `domain.py` (the `Block` union) and a renderer in
-  `frontend/src/components/blocks.tsx`. The agent picks it up automatically through the
-  output schema.
-* **Notifications**: subscribe to run completion in `Runtime._finish_run` and post the headline
-  + TL;DR + link.
+* **New visualization**: add the name to `Viz` in `knowledge/defs.py` and a renderer in
+  `frontend/src/components/panels.tsx`. Agents learn about it from the panel schema.
+* **New tool group**: add tools to `runtime/agent.py`'s `TOOL_GROUPS` and a line to `MECHANICS`.
+* **Notifications**: subscribe to run completion in `Runtime._finish_run`, or make a webhook
+  source a tool that agents call (set it to *ask* to approve each message).
 
 ## Quality gates
 
-`make check` runs: ruff (lint + format check), ty (Astral type checker), pytest (unit + API end-to-end
-learning loop + scripted-LLM path), oxlint, `tsc -b` (strict), vitest.
+`make check` runs ruff (lint and format), ty, pytest (workspace, connectors, code mode, the API
+end to end, and the LLM path with scripted `FunctionModel`s), oxlint, `tsc -b` and vitest.

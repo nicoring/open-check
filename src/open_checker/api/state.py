@@ -2,21 +2,23 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Annotated
 
 from fastapi import Depends, HTTPException, Request
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..config import Settings
 from ..db import Database
-from ..knowledge.wiki import Wiki
-from ..models import Flow, InsightRecord, Project, Run, WikiProposal
+from ..knowledge.defs import AgentDef, kind_of
+from ..knowledge.store import Store
+from ..models import EvalRun, Finding, Project, Proposal, Run
 from ..runtime.runner import Runtime
-from ..scheduler import FlowScheduler
-from .schemas import FlowOut, InsightOut, ProposalOut, RunBrief
+from ..scheduler import AgentScheduler
+from .schemas import AgentOut, EvalRunOut, ProposalOut, RunBrief
 
 
 @dataclass
@@ -24,10 +26,10 @@ class AppState:
     settings: Settings
     db: Database
     runtime: Runtime
-    scheduler: FlowScheduler
+    scheduler: AgentScheduler
 
-    def wiki(self, project: Project) -> Wiki:
-        return Wiki(self.settings.wiki_root, project)
+    def store(self, project: Project) -> Store:
+        return self.runtime.store(project)
 
 
 def get_state(request: Request) -> AppState:
@@ -51,56 +53,67 @@ def get_or_404[T](s: Session, model: type[T], id_: int) -> T:
     return obj
 
 
-def flow_out(state: AppState, flow: Flow) -> FlowOut:
-    out = FlowOut.model_validate(flow)
-    out.next_run_at = state.scheduler.next_run(flow.id)
-    out.effective_model = state.runtime.model_for(flow)
-    return out
+def summary_line(document: str | None) -> str | None:
+    """The first meaningful line of a document, for lists."""
+    for line in (document or "").splitlines():
+        t = line.strip().lstrip("#").strip()
+        if t and not t.startswith("```"):
+            return t[:300]
+    return None
 
 
-def run_brief(s: Session, run: Run, flow_name: str | None = None) -> RunBrief:
+def run_brief(s: Session, run: Run) -> RunBrief:
     out = RunBrief.model_validate(run)
-    if run.report:
-        out.headline = run.report.get("headline")
-        out.health = run.report.get("health")
-    elif run.training:
-        out.headline = run.training.get("summary")
-    out.insight_count = (
-        s.scalar(
-            select(func.count())
-            .select_from(InsightRecord)
-            .where(InsightRecord.run_id == run.id, InsightRecord.state != "resolved")
-        )
-        or 0
-    )
-    if flow_name is None:
-        flow = s.get(Flow, run.flow_id)
-        flow_name = flow.name if flow else ""
-    out.flow_name = flow_name
+    out.summary = summary_line(run.document) if run.status == "succeeded" else None
+    open_f = s.scalars(select(Finding).where(Finding.run_id == run.id, Finding.state != "resolved")).all()
+    out.open_findings = len(open_f)
+    out.labels = dict(Counter(lbl for f in open_f for lbl in f.labels))
     return out
 
 
-def proposal_out(state: AppState, s: Session, p: WikiProposal) -> ProposalOut:
-    out = ProposalOut.model_validate(p)
-    if p.status == "pending":
-        project = s.get(Project, p.project_id)
-        if project is not None:
-            out.current, out.after = state.wiki(project).preview_proposal(p.page, p.title, p.content)
-    return out
-
-
-SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
-
-
-def sort_insights(items: list[InsightRecord]) -> list[InsightOut]:
-    items = sorted(items, key=lambda i: (i.state == "resolved", SEVERITY_ORDER.get(i.severity, 9)))
-    return [InsightOut.model_validate(i) for i in items]
-
-
-def latest_run(s: Session, flow_id: int, *, kind: str | None = "check", succeeded: bool = True) -> Run | None:
-    q = select(Run).where(Run.flow_id == flow_id)
-    if kind:
-        q = q.where(Run.kind == kind)
+def latest_run(s: Session, project_id: int, agent: str, *, succeeded: bool = True) -> Run | None:
+    q = select(Run).where(Run.project_id == project_id, Run.agent == agent, Run.trigger != "eval")
     if succeeded:
         q = q.where(Run.status == "succeeded")
     return s.scalars(q.order_by(Run.created_at.desc(), Run.id.desc()).limit(1)).first()
+
+
+def agent_out(
+    state: AppState, s: Session, project: Project, a: AgentDef, *, with_last: bool = True
+) -> AgentOut:
+    data = a.model_dump(mode="json", by_alias=True)
+    out = AgentOut(
+        **{k: data[k] for k in AgentOut.model_fields if k in data and k not in ("effective_model",)},
+        effective_model=state.runtime.model_for(a),
+    )
+    out.next_run_at = state.scheduler.next_run(project.id, a.slug)
+    if with_last:
+        last = latest_run(s, project.id, a.slug, succeeded=False)
+        out.last_run = run_brief(s, last) if last else None
+    cases, _ = state.store(project).eval_cases(a.slug)
+    out.eval_cases = len(cases)
+    return out
+
+
+def proposal_out(state: AppState, s: Session, p: Proposal) -> ProposalOut:
+    out = ProposalOut.model_validate(p)
+    out.kind = kind_of(p.path)
+    project = s.get(Project, p.project_id)
+    if project is not None:
+        store = state.store(project)
+        if p.status == "pending":
+            out.current, out.after = store.apply_change(p.path, p.content, p.mode)
+        elif p.mode == "replace":
+            out.after = p.content
+    if p.eval_run_id is not None:
+        ev = s.get(EvalRun, p.eval_run_id)
+        out.eval = EvalRunOut.model_validate(ev) if ev else None
+    return out
+
+
+LABEL_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+
+
+def finding_rank(f: Finding) -> tuple[int, int, int]:
+    best = min((LABEL_ORDER.get(lbl, 5) for lbl in f.labels), default=5)
+    return (f.state == "resolved", best, f.position)

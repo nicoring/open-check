@@ -1,104 +1,100 @@
 # Assumptions & decisions (for review)
 
-This MVP was built in a hands-off session. Every place where I had to make a call is listed
+Every place where I had to make a call while building the building-blocks redesign is listed
 here, roughly in order of how much it shapes the product. Items marked **⚑** are the ones I'd
-most like you to confirm or overrule.
+most like you to confirm or overrule. (The MVP's assumptions are in git history.)
 
-## Product
+## The model of the product
 
-1. **⚑ The unit of output is a "briefing", not a dashboard.** A run produces a typed `Report`:
-   headline → health → TL;DR → prioritized insights (evidence, recommended action, confidence)
-   → 1–4 supporting views the agent picks (KPI tiles, entity health grid, time series, table,
-   markdown) → "checked and fine". The agent chooses views from a fixed set of block types
-   rather than generating arbitrary UI — safer to render, consistent look, still situational.
-2. **⚑ "Drill-down" = a conversation anchored on the briefing / insight**, opened in a side
-   drawer. The agent gets the briefing as context, can query every source, and can propose
-   knowledge (`remember`). Conversations are kept and can be opened as full pages under *Ask*.
-3. **Insight continuity via stable keys.** The model is asked to reuse keys like
-   `copperleaf:churn-risk`; the runtime marks insights *new / ongoing (since …) / resolved*
-   against the previous successful run of the same flow. If a model is sloppy with keys,
-   continuity degrades (no fuzzy matching yet).
-4. **Project briefing** aggregates the latest run of every flow; the same key reported by
-   several flows is shown once (most severe).
-5. **"Train"** is interpreted as an exploration run whose output is knowledge (baselines,
-   entity profiles, how sources connect, open questions), not a report. Other learning
-   channels: feedback notes on insights, `remember` in conversations, and direct wiki edits.
-   There is no model fine-tuning; "improves over time" = better context.
-6. **Feedback** is 👍 / 👎 plus an optional note. A note becomes a knowledge proposal (page
-   `feedback/<entity>.md`) that mentions the insight key, and is also passed to future runs of
-   the flow directly as "human feedback on earlier insights" — so it has effect even before the
-   proposal is reviewed.
-7. **Users/auth/multi-tenancy are out of scope.** Single-user, local tool. No login. Anyone
-   who can reach the port can do everything — run it on localhost or behind your own auth proxy.
-8. **Notifications (Slack / email) are not included.** The briefing lives in the UI. This is the
-   most obvious next step for an "exec gets the report" workflow.
+1. **⚑ Files are the source of truth for behavior.** Agents, playbooks, rules, facts,
+   dashboards, saved queries and test cases are text files under `data/projects/<slug>/`, kind by
+   folder. You can read, grep or put them in git outside the app. The app versions every change
+   it makes; edits made directly on disk are picked up but have no revision.
+2. **⚑ An agent is one markdown file**: YAML front matter for settings, the body is its
+   instructions. Presets (check, explore, analyst, triage, reflection, blank) only fill in the
+   starting file — there is no "mode" in code any more. The code describes what tools *do*
+   (`MECHANICS`); what an agent should *do* is always in files.
+3. **⚑ Output is a markdown document with embedded panels**, plus optional findings and optional
+   schema-checked data. Findings are opt-in per agent. Labels on findings are free text; only the
+   words critical / high / medium / low / info get severity styling and ordering.
+4. **Dashboards follow Grafana's model** (variables, panels, a query + a visualization, data
+   frames) but deliberately small: six visualizations, a six-column grid with three widths, no
+   time-range picker (tools take their own `days` arguments), no alerting. Charts follow a
+   validated categorical palette with at most 8 series; extra series are listed as "+N more".
+5. **Comment anywhere**: on a run, any selected passage of its document, a finding or a file.
+   *Question* → the agent answers in a conversation; *correction* → it answers and proposes a
+   change; *note* → kept and shown to the next run. Comments on dashboard panels and individual
+   trace steps are not in the UI yet (the API accepts `event` targets).
 
-## Knowledge base
+## Control and evolution
 
-9. **⚑ Agent-written knowledge is reviewed by default.** Proposals wait in *Knowledge → Review*
-   (diff, edit-before-accept, reject). A per-project toggle enables auto-apply; every change —
-   human or agent — is a revision that can be diffed and undone.
-10. **Pages are markdown files on disk** (`data/wikis/<project-slug>/…`), so they can be read,
-    grepped or put in git outside the app. The revision log lives in SQLite. If you edit files
-    on disk directly, the app sees the change but has no revision for it.
-11. **Agent proposals append** a note to a page (creating it if needed). Agents cannot rewrite or
-    delete pages; only humans can. Keeps reviews small and the failure mode benign.
-12. **The whole wiki is put into the agent's context** while it is under ~24k characters;
-    beyond that the agent gets an index and uses `wiki_search` / `wiki_read`. Search is naive
-    keyword scoring — no embeddings yet.
+6. **⚑ Per-agent autonomy per kind of file** — `suggest` (default for everything), `auto_if_evals`,
+   `auto`. An agent can only auto-apply changes to its *own* definition, never another agent's.
+   With `auto_if_evals`, a change is applied only when test cases cover it and none regresses;
+   otherwise it waits in Review with the reason.
+7. **⚑ Tool policies per source tool** — `allow` / `ask` / `block`. *Ask* creates an approval
+   request and the agent is told the call is pending; approving it executes the call later, but
+   the result is not fed back into the run that asked (it is shown on the request). Blocked tools
+   are invisible to agents.
+8. **Proposals are validated before they are queued** (a broken agent file or dashboard can't be
+   proposed). YAML files are always replaced as a whole; markdown can be appended to.
+9. **Chained agents** run after another agent's successful run, optionally only when it reported
+   a finding with a given label. The chain is limited to depth 3; agents can also call each other
+   explicitly with the `agents` tool group (same limit).
+10. **Webhooks** use one token per project in the URL (`?token=`). Anyone with the token can start
+    the project's webhook-enabled agents. The body (up to 50,000 characters) becomes the run's input.
+
+## Tests (evals)
+
+11. **⚑ Test cases replay recorded source data.** Every run that called a source stores a snapshot
+    of those calls. Replay matches calls by tool and arguments; a call that wasn't recorded fails
+    with a clear error, and the run notes the miss. With a real model that explores differently
+    from the recorded run, misses are likely — the fix is to save cases from runs of the same
+    agent, or to record broader snapshots. "Today" is pinned to the snapshot's date.
+12. **Expectations are deliberately simple** — finding / no_finding (substring of key, title or
+    entity), mentions / not_mentions (document text), max_tool_calls, judge (a model answers yes/no
+    with a reason). The judge is skipped with the demo model; a case with only skipped checks is
+    reported as *skipped*, not failed.
+13. **Eval runs are dry runs**: no proposals, approvals or child runs are written. They show up as
+    runs with trigger `eval`, hidden from lists unless asked for.
+14. **Schema output is checked shallowly** — the JSON schema is given to the model, and the runtime
+    only checks required top-level keys. Full JSON-schema validation is a small step if needed.
 
 ## Runtime
 
-13. **⚑ Default model `anthropic:claude-opus-5-5`** when `ANTHROPIC_API_KEY` is set (then
-    `openai:gpt-5` for `OPENAI_API_KEY`), overridable globally (`OPEN_CHECKER_DEFAULT_MODEL`) and
-    per flow. Any pydantic-ai model id works — that is the "vendor-agnostic" part for models.
-    No real-provider run was executed during development (no key on the build machine); the
-    LLM path is covered by tests with a scripted `FunctionModel` exercising the same tools,
-    instructions and output schema.
-14. **⚑ Offline demo model.** Without a key the default is `demo`, a deterministic stand-in that
-    runs the real pipeline (code mode, MCP sources, knowledge, typed output) but only
-    understands the demo dataset. It is clearly flagged in the UI.
-15. **Code mode is on by default** and implemented with Monty (`pydantic-monty`): one sandbox
-    session per run (variables persist between `run_code` calls), sources exposed as importable
-    modules of async functions, keyword-only args, 60 s per execution, 512 MB, ≤ 400 tool calls
-    per execution. Direct `call_tool` is always available too. Monty is a Python subset; if a
-    model writes unsupported Python it gets the error and retries.
-16. **Limits per run**: 40 model requests, 120 tool calls, 15 minutes. Not configurable in the
-    UI yet.
-17. **One broken source does not fail a run.** It is reported in the trace and to the agent as
-    unavailable, so the briefing can mention the data gap.
-18. **Execution is in-process** (asyncio tasks + APScheduler cron, UTC). Runs that were in flight
-    when the server stopped are marked failed on restart. A flow cannot have two runs at once.
-    No queue/worker separation — fine for a single node, the first thing to change for scale.
-19. **SQLite** via SQLAlchemy, tables created on startup. **No migrations** (Alembic) yet — schema
-    changes during the MVP phase mean deleting `data/open_checker.db`.
+15. **⚑ Default model `anthropic:claude-opus-5-5`** when `ANTHROPIC_API_KEY` is set (then
+    `openai:gpt-5` for `OPENAI_API_KEY`), overridable globally and per agent. No real-provider run
+    was executed during development; the LLM path is covered by tests with scripted
+    `FunctionModel`s exercising the same tools, instructions, output validation and retries.
+16. **Offline demo model** (`demo`) is a test fixture that goes through the real pipeline but only
+    understands the demo dataset. It is flagged in the UI. With real access, the demo should
+    become recorded sources plus test cases.
+17. **Limits per run** default to 40 model requests, 120 tool calls, 15 minutes, configurable per
+    agent. Code mode: 60 s per execution, one snippet at a time per run.
+18. **Execution is in-process** (asyncio + APScheduler cron in UTC; the scheduler re-reads agent
+    files every 5 minutes and after every change through the app). Runs in flight when the server
+    stops are marked failed on restart. An agent can't run twice at once (HTTP 409).
+19. **⚑ No migrations.** The schema changed completely from the MVP. Delete `data/open_checker.db`
+    (and `data/wikis/`) from an MVP install; tables are created on startup.
 20. **Secrets**: connector configs are stored in plain text in SQLite; use `${ENV_VAR}`
-    placeholders to keep tokens in the environment. MCP stdio commands run on the server with
-    the server's permissions — only configure commands you trust.
-
-## Connectors
-
-21. **MCP first** (streamable HTTP URL with headers, or stdio command) plus a **generic REST
-    connector** where you declare endpoints as JSON. No OAuth flows, no OpenAPI import yet.
-22. **The demo** is a fictional B2B SaaS ("Acme SaaS") with six customers and five systems (CRM,
-    warehouse, product analytics, support/feedback, observability). Each system is a real
-    FastMCP server running in-process, so the demo goes through the same MCP client path as a
-    remote server. Data is generated deterministically relative to "today".
+    placeholders. MCP stdio commands run with the server's permissions.
+21. **Single user, no auth.** Anyone who can reach the port can do everything. Authors in the
+    revision log are `user` or `agent:<slug>`.
 
 ## UI
 
-23. React + TypeScript + Vite, Tailwind, TanStack Query; no component library. Live progress via
-    polling (1–2 s while something runs) rather than SSE/websockets — simpler, robust, good
-    enough for runs that take seconds to minutes.
-24. Status colors follow a validated status palette and are always paired with an icon and a
-    text label (never color alone). Charts are hand-rolled SVG with hover tooltips and a
-    "show data" table fallback. Light theme only for now.
-25. The built UI is served by the Python server from `frontend/dist`, so production is a single
-    process. During development Vite proxies `/api`.
+22. React + TypeScript + Vite, Tailwind, TanStack Query; no component library. Live state by
+    polling. Status is always icon + text, never color alone. Light theme only.
+23. **Editing a dashboard in the UI rewrites its YAML** — key order is kept, but comments in the
+    file are lost. Edit the file in Workspace if you keep comments there.
+24. **Configure form vs raw file**: the agent form covers every front-matter field; the raw file
+    is always one click away and is what is saved.
+25. The navigation is organised by building block (Agents, Dashboards, Workspace, Tests, Sources)
+    plus the two places you act (Home, Review). *Ask* talks to any agent; the default is the
+    project's `analyst`.
 
 ## Environment notes
 
-26. Node.js was not installed on the build machine; I installed the Node LTS tarball into
-    `~/.local/node` (no system changes, not added to your shell profile). Add
-    `~/.local/node/bin` to your `PATH`, or use your own Node ≥ 22.
-27. Nothing was committed to git — the working tree is left for you to review.
+26. Node.js was installed into `~/.local/node` on the build machine (no system changes, not added
+    to your shell profile); the Makefile adds it to `PATH`. Use your own Node ≥ 22 if you prefer.
+27. Nothing from the redesign is committed yet — the working tree is left for you to review.

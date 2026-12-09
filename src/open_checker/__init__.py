@@ -17,9 +17,10 @@ def main() -> None:
     serve.add_argument("--port", type=int, default=8000)
     serve.add_argument("--reload", action="store_true")
     sub.add_parser("seed-demo", help="Create the demo project")
-    run = sub.add_parser("run", help="Run one flow now and print the briefing")
-    run.add_argument("flow_id", type=int)
-    run.add_argument("--training", action="store_true")
+    run = sub.add_parser("run", help="Run an agent now and print its output")
+    run.add_argument("project", help="Project slug, e.g. acme-saas")
+    run.add_argument("agent", help="Agent slug, e.g. daily-customer-health")
+    run.add_argument("--input", default="", help="Input for the run")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 
@@ -42,25 +43,32 @@ def main() -> None:
         db = Database(settings.db_path)
         db.create_all()
         with db.session() as s:
-            p = seed_demo(s, settings.wiki_root)
+            p = seed_demo(s, settings.workspace_root)
             print(f"Demo project '{p.name}' ready (id {p.id}).")
     elif args.cmd == "run":
-        asyncio.run(_run_once(args.flow_id, "training" if args.training else "check"))
+        asyncio.run(_run_once(args.project, args.agent, args.input))
 
 
-async def _run_once(flow_id: int, kind: str) -> None:
+async def _run_once(project_slug: str, agent: str, input: str) -> None:
+    from sqlalchemy import select
+
     from .config import get_settings
     from .db import Database
-    from .models import Run
+    from .models import Finding, Project, Run
     from .runtime.runner import Runtime
 
     settings = get_settings()
     db = Database(settings.db_path)
     db.create_all()
+    with db.session() as s:
+        project = s.scalars(select(Project).where(Project.slug == project_slug)).first()
+        if project is None:
+            raise SystemExit(f"No project {project_slug!r}")
+        pid = project.id
     rt = Runtime(db, settings)
     await rt.start()
     try:
-        run_id = rt.start_run(flow_id, kind=kind)
+        run_id = rt.start_run(pid, agent, input=input)
         await rt.wait_idle()
         with db.session() as s:
             run = s.get(Run, run_id)
@@ -68,11 +76,9 @@ async def _run_once(flow_id: int, kind: str) -> None:
             print(f"Run #{run.id}: {run.status}")
             if run.error:
                 print(run.error)
-            if run.report:
-                print(f"\n{run.report['headline']}\n")
-                for line in run.report["tldr"]:
-                    print(f"  • {line}")
-            if run.training:
-                print(run.training["summary"])
+            if run.document:
+                print("\n" + run.document)
+            for f in s.scalars(select(Finding).where(Finding.run_id == run_id).order_by(Finding.position)):
+                print(f"  [{f.state}] {', '.join(f.labels)} — {f.title}")
     finally:
         await rt.stop()

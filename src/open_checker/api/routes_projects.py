@@ -1,43 +1,41 @@
-"""Projects, connectors, the project briefing and system info."""
+"""System info, projects and their home view, sources (connectors) and webhooks."""
 
 from __future__ import annotations
 
+import json
 import re
+import shutil
+from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from sqlalchemy import func, select
 
 from ..config import DEMO_MODEL
-from ..connectors.registry import build_connector
+from ..connectors.registry import ConnectorSet, build_connector
 from ..demo.seed import seed_demo
-from ..models import Connector, Flow, InsightRecord, Project, Run, WikiProposal
+from ..models import ActionRequest, Connector, Finding, Project, Proposal, Run
+from ..presets import default_files
+from ..runtime.runner import AgentNotFound
+from .routes_agents import run_detail
 from .schemas import (
-    Briefing,
     ConnectorIn,
     ConnectorOut,
     ConnectorPatch,
     ConnectorTestOut,
-    FlowBriefing,
+    FindingOut,
+    HomeAgent,
+    HomeOut,
     ProjectIn,
     ProjectOut,
     ProjectPatch,
     ProjectSummary,
+    SourceCatalog,
     SystemOut,
     ToolOut,
 )
-from .state import (
-    SessionDep,
-    StateDep,
-    flow_out,
-    get_or_404,
-    latest_run,
-    run_brief,
-    sort_insights,
-)
+from .state import SessionDep, StateDep, agent_out, finding_rank, get_or_404, latest_run, run_brief
 
 router = APIRouter(prefix="/api")
-
-_HEALTH_RANK = {"critical": 3, "watch": 2, "unknown": 1, "good": 0}
 
 
 def _slugify(name: str) -> str:
@@ -67,56 +65,53 @@ def system(state: StateDep) -> SystemOut:
 
 
 @router.get("/projects", response_model=list[ProjectSummary])
-def list_projects(s: SessionDep) -> list[ProjectSummary]:
+def list_projects(state: StateDep, s: SessionDep) -> list[ProjectSummary]:
     out = []
     for p in s.scalars(select(Project).order_by(Project.created_at)):
-        healths: list[str] = []
-        headline = None
-        last_at = None
-        for f in p.flows:
-            run = latest_run(s, f.id)
-            if run and run.report:
-                healths.append(run.report.get("health", "unknown"))
-                if last_at is None or run.created_at > last_at:
-                    last_at, headline = run.created_at, run.report.get("headline")
-        pending = s.scalar(
-            select(func.count())
-            .select_from(WikiProposal)
-            .where(WikiProposal.project_id == p.id, WikiProposal.status == "pending")
-        )
+        agents, _ = state.store(p).agents()
+        last = s.scalar(select(func.max(Run.created_at)).where(Run.project_id == p.id, Run.trigger != "eval"))
         out.append(
             ProjectSummary(
                 **ProjectOut.model_validate(p).model_dump(),
-                flow_count=len(p.flows),
-                connector_count=len(p.connectors),
-                pending_proposals=pending or 0,
-                health=max(healths, key=lambda h: _HEALTH_RANK.get(h, 0)) if healths else None,
-                headline=headline,
-                last_run_at=last_at,
+                agent_count=len(agents),
+                connector_count=s.scalar(
+                    select(func.count()).select_from(Connector).where(Connector.project_id == p.id)
+                )
+                or 0,
+                pending_reviews=s.scalar(
+                    select(func.count())
+                    .select_from(Proposal)
+                    .where(Proposal.project_id == p.id, Proposal.status == "pending")
+                )
+                or 0,
+                open_findings=len(_open_findings(state, s, p)),
+                last_run_at=last,
             )
         )
     return out
 
 
 @router.post("/projects", response_model=ProjectOut, status_code=201)
-def create_project(body: ProjectIn, s: SessionDep) -> Project:
+def create_project(body: ProjectIn, state: StateDep, s: SessionDep) -> Project:
     base = _slugify(body.name)
-    slug, n = base, 1
+    slug, n = base, 2
     while s.scalars(select(Project).where(Project.slug == slug)).first():
-        n += 1
-        slug = f"{base}-{n}"
+        slug, n = f"{base}-{n}", n + 1
     p = Project(slug=slug, name=body.name, description=body.description)
     s.add(p)
     s.flush()
+    store = state.store(p)
+    for path, content in default_files().items():
+        if store.read(path) is None:
+            store.write(s, path, content, author="system", reason="Project defaults")
     return p
 
 
 @router.post("/demo", response_model=ProjectOut, status_code=201)
 def create_demo(state: StateDep, s: SessionDep) -> Project:
-    project = seed_demo(s, state.settings.wiki_root)
+    project = seed_demo(s, state.settings.workspace_root)
     s.flush()
-    for f in project.flows:
-        state.scheduler.sync(f)
+    state.scheduler.sync_project(project.id)
     return project
 
 
@@ -136,59 +131,63 @@ def patch_project(project_id: int, body: ProjectPatch, s: SessionDep) -> Project
 @router.delete("/projects/{project_id}", status_code=204)
 def delete_project(project_id: int, state: StateDep, s: SessionDep) -> None:
     p = get_or_404(s, Project, project_id)
-    for f in p.flows:
-        state.scheduler.remove(f.id)
+    workspace = state.store(p).dir
     s.delete(p)
+    s.flush()
+    shutil.rmtree(workspace, ignore_errors=True)
+    state.scheduler.sync_project(project_id)
 
 
-@router.get("/projects/{project_id}/briefing", response_model=Briefing)
-def briefing(project_id: int, state: StateDep, s: SessionDep) -> Briefing:
-    """The cross-flow executive briefing: latest result of every flow, most important first."""
+def _open_findings(state: StateDep, s: SessionDep, p: Project) -> list[Finding]:
+    agents, _ = state.store(p).agents()
+    out: list[Finding] = []
+    for a in agents:
+        last = latest_run(s, p.id, a.slug)
+        if last is not None:
+            out += s.scalars(
+                select(Finding).where(Finding.run_id == last.id, Finding.state != "resolved")
+            ).all()
+    return out
+
+
+@router.get("/projects/{project_id}/home", response_model=HomeOut)
+def home(project_id: int, state: StateDep, s: SessionDep) -> HomeOut:
+    """The project at a glance: every agent's latest output, and the top findings across agents."""
     p = get_or_404(s, Project, project_id)
-    flows: list[FlowBriefing] = []
-    top: list[InsightRecord] = []
-    for f in sorted(p.flows, key=lambda f: f.created_at):
-        run = latest_run(s, f.id)
-        insights: list[InsightRecord] = []
-        if run is not None:
-            insights = list(s.scalars(select(InsightRecord).where(InsightRecord.run_id == run.id)))
-            top += [i for i in insights if i.state != "resolved"]
-        running = (
-            s.scalars(
-                select(Run).where(Run.flow_id == f.id, Run.status.in_(["queued", "running"])).limit(1)
-            ).first()
-            is not None
-        )
-        flows.append(
-            FlowBriefing(
-                flow=flow_out(state, f),
-                run=run_brief(s, run, f.name) if run else None,
-                insights=sort_insights(insights),
-                running=running,
+    agents, _ = state.store(p).agents()
+    items = []
+    for a in agents:
+        last = latest_run(s, p.id, a.slug)
+        items.append(
+            HomeAgent(
+                agent=agent_out(state, s, p, a),
+                run=run_detail(state, s, last, events=False) if last else None,
             )
         )
-    # the same issue can be reported by several flows: keep the most severe per key
-    by_key: dict[str, InsightRecord] = {}
-    for i in sort_insights_records(top):
-        by_key.setdefault(i.key, i)
-    healths = [fb.run.health for fb in flows if fb.run and fb.run.health]
-    pending = s.scalar(
-        select(func.count())
-        .select_from(WikiProposal)
-        .where(WikiProposal.project_id == p.id, WikiProposal.status == "pending")
-    )
-    return Briefing(
+    findings = sorted(_open_findings(state, s, p), key=finding_rank)
+    running = s.scalars(
+        select(Run).where(
+            Run.project_id == p.id, Run.status.in_(["queued", "running"]), Run.trigger != "eval"
+        )
+    ).all()
+    return HomeOut(
         project=ProjectOut.model_validate(p),
-        health=max(healths, key=lambda h: _HEALTH_RANK.get(h, 0)) if healths else "unknown",
-        flows=flows,
-        top_insights=sort_insights(list(by_key.values()))[:8],
-        pending_proposals=pending or 0,
+        agents=items,
+        findings=[FindingOut.model_validate(f) for f in findings],
+        pending_reviews=s.scalar(
+            select(func.count())
+            .select_from(Proposal)
+            .where(Proposal.project_id == p.id, Proposal.status == "pending")
+        )
+        or 0,
+        pending_actions=s.scalar(
+            select(func.count())
+            .select_from(ActionRequest)
+            .where(ActionRequest.project_id == p.id, ActionRequest.status == "pending")
+        )
+        or 0,
+        running=[run_brief(s, r) for r in running],
     )
-
-
-def sort_insights_records(items: list[InsightRecord]) -> list[InsightRecord]:
-    order = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
-    return sorted(items, key=lambda i: order.get(i.severity, 9))
 
 
 # --------------------------------------------------------------------------- connectors
@@ -232,11 +231,7 @@ def patch_connector(connector_id: int, body: ConnectorPatch, s: SessionDep) -> C
 
 @router.delete("/connectors/{connector_id}", status_code=204)
 def delete_connector(connector_id: int, s: SessionDep) -> None:
-    c = get_or_404(s, Connector, connector_id)
-    for f in s.scalars(select(Flow).where(Flow.project_id == c.project_id)):
-        if c.id in (f.connector_ids or []):
-            f.connector_ids = [i for i in f.connector_ids if i != c.id]
-    s.delete(c)
+    s.delete(get_or_404(s, Connector, connector_id))
 
 
 @router.post("/connectors/{connector_id}/test", response_model=ConnectorTestOut)
@@ -253,3 +248,57 @@ async def test_connector(connector_id: int, state: StateDep) -> ConnectorTestOut
         ok=True,
         tools=[ToolOut(name=t.name, description=t.description, parameters=t.parameters) for t in tools],
     )
+
+
+@router.get("/projects/{project_id}/catalog", response_model=list[SourceCatalog])
+async def catalog(project_id: int, state: StateDep) -> list[SourceCatalog]:
+    """All enabled sources with their tools (for the query editor)."""
+    with state.db.session() as s:
+        get_or_404(s, Project, project_id)
+        rows = state.runtime.connector_rows(s, project_id)
+    out = []
+    async with ConnectorSet(rows) as cs:
+        for name, oc in sorted(cs.connectors.items()):
+            out.append(
+                SourceCatalog(
+                    name=name,
+                    description=oc.connector.description,
+                    tools=[
+                        ToolOut(name=t.name, description=t.description, parameters=t.parameters)
+                        for t in cs.visible_tools(name)
+                    ],
+                )
+            )
+        out += [SourceCatalog(name=n, description="", tools=[], error=e) for n, e in cs.errors.items()]
+    return out
+
+
+# --------------------------------------------------------------------------- webhooks
+
+
+@router.post("/hooks/{project_slug}/{agent_slug}", status_code=202)
+async def webhook(
+    project_slug: str, agent_slug: str, token: str, request: Request, state: StateDep
+) -> dict[str, Any]:
+    """Trigger an agent from another system. The request body (JSON or text) becomes the run's input."""
+    with state.db.session() as s:
+        p = s.scalars(select(Project).where(Project.slug == project_slug)).first()
+        if p is None or token != p.webhook_token:
+            raise HTTPException(404, "Unknown project or wrong token")
+        try:
+            agent = state.store(p).agent(agent_slug)
+        except KeyError as e:
+            raise HTTPException(404, str(e)) from e
+        if not any(t.type == "webhook" for t in agent.triggers):
+            raise HTTPException(403, f"Agent {agent_slug!r} has no webhook trigger")
+        pid = p.id
+    raw = await request.body()
+    try:
+        payload = json.dumps(json.loads(raw), indent=1) if raw else ""
+    except ValueError:
+        payload = raw.decode("utf-8", "replace")
+    try:
+        run_id = state.runtime.start_run(pid, agent_slug, trigger="webhook", input=payload[:50_000])
+    except AgentNotFound as e:
+        raise HTTPException(404, str(e)) from e
+    return {"run_id": run_id}

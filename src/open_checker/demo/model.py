@@ -2,7 +2,8 @@
 
 It lets the whole product be used without an API key, while exercising the real runtime path:
 it writes analysis code that runs in the Monty sandbox against the (MCP) demo sources, reads the
-knowledge base and feedback from its instructions, and returns a typed :class:`Report`.
+facts, rules and feedback from its instructions, proposes knowledge through the real tools, and
+returns the agent output (a document with panels, plus findings).
 
 It only understands the demo dataset. With other sources it reports that a real model is needed.
 """
@@ -25,7 +26,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
-from ..domain import (
+from .report import (
     EntityGridBlock,
     EntityStatus,
     Evidence,
@@ -41,7 +42,7 @@ from ..domain import (
     Severity,
     TableBlock,
     TimeseriesBlock,
-    TrainingResult,
+    to_output,
 )
 
 DEMO_MODULES = ("crm", "warehouse", "analytics", "support", "observability")
@@ -232,9 +233,19 @@ def _dismissed_keys(instructions: str) -> dict[str, str]:
     return out
 
 
-def _final(info: AgentInfo, output: Report | TrainingResult) -> ModelResponse:
-    tool = info.output_tools[0].name
-    return ModelResponse(parts=[ToolCallPart(tool, output.model_dump(mode="json"))], model_name="demo")
+def _final(info: AgentInfo, output: Report | str) -> ModelResponse:
+    """Finish with ``output``: a report (converted to document + findings) or a markdown document."""
+    if not info.output_tools:
+        text = output if isinstance(output, str) else output.headline
+        return ModelResponse(parts=[TextPart(text)], model_name="demo")
+    tool = info.output_tools[0]
+    props = (tool.parameters_json_schema or {}).get("properties", {})
+    payload = to_output(output) if isinstance(output, Report) else {"document": output, "findings": []}
+    if "findings" not in props:
+        payload.pop("findings", None)
+    if "data" in props:
+        payload["data"] = {}
+    return ModelResponse(parts=[ToolCallPart(tool.name, payload)], model_name="demo")
 
 
 def _pct(x: float) -> str:
@@ -575,6 +586,13 @@ def _analyse(data: dict[str, Any], today: date, dismissed: dict[str, str]) -> Re
     )
 
 
+_NOT_SUPPORTED_DOC = (
+    "# No LLM configured\n\nThe offline demo model only understands the demo data sources. Set "
+    "`ANTHROPIC_API_KEY` (or `OPENAI_API_KEY` / `OPEN_CHECKER_DEFAULT_MODEL`) and restart to work with your "
+    "own sources.\n"
+)
+
+
 def _not_supported_report() -> Report:
     return Report(
         headline="No LLM configured: the offline demo model only understands the demo data sources.",
@@ -589,7 +607,7 @@ def _check(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     returns = _tool_returns(messages)
     if not returns:
         if not _has_demo_sources(info):
-            return _final(info, _not_supported_report())
+            return _final(info, _not_supported_report() if info.output_tools else _NOT_SUPPORTED_DOC)
         return ModelResponse(
             parts=[
                 TextPart("Pulling all five sources in one sandboxed script and correlating per customer."),
@@ -614,24 +632,27 @@ def _check(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
 # --------------------------------------------------------------------------- training
 
 
-def _training(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+def _explore(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     returns = _tool_returns(messages)
     if not returns:
         if not _has_demo_sources(info):
-            return _final(
-                info,
-                TrainingResult(
-                    summary="No LLM configured: the offline demo model can only learn from the demo sources.",
-                    learnings=[],
-                    open_questions=[
-                        "Configure a real model (e.g. set ANTHROPIC_API_KEY) to train on your own sources."
-                    ],
-                ),
-            )
+            return _final(info, _NOT_SUPPORTED_DOC)
         return ModelResponse(parts=[ToolCallPart("run_code", {"code": TRAINING_SCRIPT})], model_name="demo")
+    if returns[-1].tool_name == "propose_change":
+        outcomes = [r.content for r in returns if r.tool_name == "propose_change"]
+        return _final(
+            info,
+            "# What I learned\n\n"
+            f"Explored 5 sources and proposed {len(outcomes)} knowledge updates: a baselines table, a profile per "
+            "customer and a guide to the data sources.\n\n"
+            + "\n".join(f"- {o}" for o in outcomes)
+            + "\n\n## Open questions for the team\n\n"
+            "- Which accounts are strategic and deserve a lower threshold?\n"
+            "- Are there planned events (migrations, holidays) that explain usage changes?\n",
+        )
     data = _parse_code_result(returns[-1].content)
     if data is None:
-        return _final(info, TrainingResult(summary="Exploration failed; see the run trace.", learnings=[]))
+        return _final(info, "# Exploration failed\n\nSee the run trace for details.\n")
     learnings: list[LearningProposal] = []
     rows = [
         "| Account | Weekday DAU | Weekend DAU | Typical error rate | Typical p95 | Tickets / 30d |",
@@ -687,19 +708,15 @@ def _training(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             reason="Training: document the sources and how they connect.",
         )
     )
-    return _final(
-        info,
-        TrainingResult(
-            summary=(
-                f"Explored 5 sources and {len(data['accounts'])} accounts. Proposed a baselines table, "
-                f"{len(data['accounts'])} customer profiles and a data-source guide for review."
-            ),
-            learnings=learnings,
-            open_questions=[
-                "Which accounts are strategic and deserve a lower alert threshold?",
-                "Are there planned events (migrations, holidays) that explain usage changes?",
-            ],
-        ),
+    return ModelResponse(
+        parts=[
+            ToolCallPart(
+                "propose_change",
+                {"path": lp.page, "content": lp.content, "reason": lp.reason, "mode": "append"},
+            )
+            for lp in learnings
+        ],
+        model_name="demo",
     )
 
 
@@ -717,10 +734,39 @@ def _account_ids_in(text: str, instructions: str) -> list[str]:
         if aid in text.lower():
             ids.append(aid)
     if not ids:
-        m = re.search(r"insight with key `([a-z0-9_\-]+):", instructions)
+        m = re.search(r"from the finding `([a-z0-9_\-]+):", instructions)
         if m:
             ids.append(m.group(1))
     return ids
+
+
+_KEY_RE = re.compile(r"`([a-z0-9_\-]+:[a-z0-9_\-]+)`")
+
+
+def _remember_call(text: str, instructions: str, ids: list[str], today: date) -> ToolCallPart:
+    """Persist what the user said: a rule when it dismisses a finding, otherwise a fact."""
+    m = _KEY_RE.search(text) or re.search(r"from the finding `([a-z0-9_\-]+:[a-z0-9_\-]+)`", instructions)
+    key = m.group(1) if m else None
+    said = re.sub(r"\s+", " ", text.split("Correction:", 1)[-1].split("Please persist", 1)[0]).strip(" >")
+    if key and re.search(
+        r"expected|known|not actionable|false positive|ignore|not an issue|planned", text, re.I
+    ):
+        body = f"Don't report `{key}` as an issue — it is expected: {said}"
+        return ToolCallPart(
+            "propose_change",
+            {
+                "path": f"rules/{key.replace(':', '-')}.md",
+                "content": body,
+                "mode": "replace",
+                "reason": "The team said this finding is expected / not actionable.",
+            },
+        )
+    page = f"customers/{ids[0]}.md" if ids else "notes.md"
+    note = f"- {today.isoformat()}: {said}" + (f" (re finding `{key}`)" if key else "")
+    return ToolCallPart(
+        "propose_change",
+        {"path": page, "content": note, "mode": "append", "reason": "Shared by the team in a conversation."},
+    )
 
 
 def _chat(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -730,12 +776,11 @@ def _chat(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     ids = _account_ids_in(text, instructions)
     if returns:
         ret = returns[-1]
-        if ret.tool_name == "remember":
+        if ret.tool_name == "propose_change":
             return ModelResponse(
                 parts=[
                     TextPart(
-                        f"Got it. {ret.content} You can review it under **Knowledge → Review**. "
-                        "Future checks will take it into account once it is approved."
+                        f"Got it. {ret.content} Approved changes are used by every agent from the next run on."
                     )
                 ],
                 model_name="demo",
@@ -747,31 +792,8 @@ def _chat(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             )
         return ModelResponse(parts=[TextPart(_describe_account(data))], model_name="demo")
 
-    if _REMEMBER_RE.search(text):
-        m = re.search(r"insight with key `([a-z0-9_\-]+:[a-z0-9_\-]+)`", instructions)
-        key = m.group(1) if m else None
-        page = f"customers/{ids[0]}.md" if ids else "notes.md"
-        note = f"- {_today(info).isoformat()}: {text.strip()}"
-        if key:
-            note += (
-                f" (insight `{key}` is expected / not actionable)"
-                if re.search(r"expected|known|not actionable|false positive|ignore", text, re.I)
-                else f" (re insight `{key}`)"
-            )
-        return ModelResponse(
-            parts=[
-                ToolCallPart(
-                    "remember",
-                    {
-                        "page": page,
-                        "title": ids[0].capitalize() if ids else "Notes",
-                        "content": note,
-                        "reason": "Shared by the user during drill-down.",
-                    },
-                )
-            ],
-            model_name="demo",
-        )
+    if _REMEMBER_RE.search(text) and any(t.name == "propose_change" for t in info.function_tools):
+        return ModelResponse(parts=[_remember_call(text, instructions, ids, _today(info))], model_name="demo")
     if ids and any(t.name == "run_code" for t in info.function_tools) and _has_demo_sources(info):
         return ModelResponse(
             parts=[ToolCallPart("run_code", {"code": _account_script(ids[0])})], model_name="demo"
@@ -828,6 +850,63 @@ def _describe_account(data: dict[str, Any]) -> str:
 # --------------------------------------------------------------------------- factory
 
 
-def demo_model(mode: str) -> FunctionModel:
-    fn = {"check": _check, "training": _training, "chat": _chat}[mode]
+def _triage(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    returns = _tool_returns(messages)
+    text = _user_text(messages)
+    ids = _account_ids_in(text, info.instructions or "")
+    if not returns:
+        if not ids or not _has_demo_sources(info):
+            return _final(info, "# Triage\n\nNothing I can investigate offline in this input.\n")
+        return ModelResponse(
+            parts=[ToolCallPart("run_code", {"code": _account_script(ids[0])})], model_name="demo"
+        )
+    data = _parse_code_result(returns[-1].content)
+    if data is None:
+        return _final(info, f"# Triage\n\nCouldn't fetch the data: {returns[-1].content}\n")
+    acc = data["account"]
+    return _final(
+        info,
+        f"# Triage brief: {acc['name']}\n\n"
+        + _describe_account(data).split("\n", 1)[1]
+        + "\n\n## Next steps\n\n"
+        f"1. {acc['csm']} (CSM) calls the customer today and acknowledges the open escalations.\n"
+        "2. Engineering confirms the root cause and an ETA for the fix.\n"
+        "3. Agree on a follow-up date before the renewal conversation.\n",
+    )
+
+
+def _reflection(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    returns = _tool_returns(messages)
+    if not returns and any(t.name == "recent_feedback" for t in info.function_tools):
+        return ModelResponse(parts=[ToolCallPart("recent_feedback", {"limit": 30})], model_name="demo")
+    feedback = str(returns[-1].content) if returns else "No feedback available."
+    return _final(
+        info,
+        "# Reflection\n\n## What I looked at\n\n"
+        + feedback
+        + "\n\n## Proposals\n\nThe offline demo model doesn't consolidate feedback into proposals. With a real "
+        "model, this agent proposes rules, playbook and instruction changes based on patterns like the above.\n",
+    )
+
+
+def _generic(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    return _final(
+        info,
+        "# Offline demo model\n\nThis agent's instructions need a real model. Set `ANTHROPIC_API_KEY` (or "
+        "`OPENAI_API_KEY` / `OPEN_CHECKER_DEFAULT_MODEL`) and restart. The demo model only runs the built-in "
+        "presets (check, explore, triage, reflection, analyst) on the demo data.\n",
+    )
+
+
+_RUNS = {"check": _check, "explore": _explore, "triage": _triage, "reflection": _reflection}
+
+
+def demo_model(preset: str) -> FunctionModel:
+    """A scripted model for the given agent preset; conversations (text output) always use the chat logic."""
+
+    def fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if not info.output_tools:
+            return _chat(messages, info)
+        return _RUNS.get(preset, _generic)(messages, info)
+
     return FunctionModel(fn, model_name="demo")

@@ -11,9 +11,18 @@
   --color-serious-ink: #a4441a;
   --color-critical: #dc3c3d;
   --color-critical-ink: #b42324;
+}
+
+/* chart series, in fixed order (validated categorical palette); plain variables, so they exist even though no utility class uses them */
+:root {
   --color-series-1: #257de0;
   --color-series-2: #f47230;
   --color-series-3: #00b894;
+  --color-series-4: #f2a600;
+  --color-series-5: #ee7fac;
+  --color-series-6: #008a17;
+  --color-series-7: #6a4ce2;
+  --color-series-8: #ec4647;
 }
 
 html, body, #root { height: 100%; }
@@ -21,3 +30,6 @@ body { @apply bg-stone-50 text-stone-900 antialiased; }
 
 .prose :where(code):not(:where(pre *))::before,
 .prose :where(code):not(:where(pre *))::after { content: none; }
+
+/* text selected inside a run document can be commented on */
+.doc-selectable ::selection { background: #cce3fd; }

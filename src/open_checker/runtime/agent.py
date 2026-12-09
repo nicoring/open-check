@@ -1,64 +1,82 @@
-"""Agent construction: tools, instructions and model resolution, shared by runs and chats."""
+"""Agent construction: tools, instructions and output, all driven by the agent's definition file.
+
+Code describes *capabilities* (which tools exist, the output format, how proposals work).
+Everything about *behavior* (role, priorities, tone, what matters) comes from workspace files:
+the agent's instructions, its skills (playbooks), binding rules and facts.
+"""
 
 from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
 from datetime import date
-from typing import Any, Literal
+from typing import Any, Protocol
 
+from pydantic import BaseModel
 from pydantic_ai import Agent, ModelRetry, RunContext
 from pydantic_ai.models import Model
+from sqlalchemy import select
 
 from ..config import DEMO_MODEL
-from ..connectors.registry import ConnectorSet
-from ..domain import LearningProposal
-from ..knowledge.wiki import Wiki
-from ..models import Flow, Project
+from ..connectors.registry import ApprovalRequired, ConnectorSet
+from ..domain import PanelProblem, extract_panels, missing_required, output_model
+from ..frames import summarize
+from ..knowledge.defs import AgentDef, DefinitionError, PanelSpec, QuerySpec
+from ..knowledge.store import InvalidPath, Store
+from ..models import Comment, EvalRun, Finding, Project, Run
 from .codemode import CodeSandbox, code_mode_api_doc
+from .queries import QueryContext, QueryError
 from .trace import Recorder, preview
 
-Mode = Literal["check", "training", "chat"]
+
+class RuntimeHooks(Protocol):
+    def on_proposal(self, proposal_id: int) -> str: ...
+
+    def request_approval(self, deps: AgentDeps, req: ApprovalRequired, reason: str) -> str: ...
+
+    async def run_child(self, deps: AgentDeps, slug: str, input: str) -> str: ...
 
 
 @dataclass
 class AgentDeps:
     project: Project
-    wiki: Wiki
+    agent: AgentDef
+    store: Store
     connectors: ConnectorSet
+    queries: QueryContext
     recorder: Recorder
-    sandbox: CodeSandbox | None
     session_factory: Any
     """Callable returning a context-managed SQLAlchemy session (``Database.session``)."""
+    hooks: RuntimeHooks
+    today: date
+    sandbox: CodeSandbox | None = None
+    run_id: int | None = None
     source: str = "run"
     source_ref: str | None = None
+    dry_run: bool = False
+    """Eval runs: proposals, approvals and child agents are simulated, nothing is written."""
+    depth: int = 0
     proposals: list[int] = field(default_factory=list)
 
 
-# --------------------------------------------------------------------------- tools
-
-
-async def run_code(ctx: RunContext[AgentDeps], code: str) -> str:
-    """Run a Python snippet in a sandbox where every data source is an importable module.
-
-    Use this to fetch from several sources at once and aggregate before looking at results:
-    ``import asyncio, crm, warehouse`` then ``await asyncio.gather(...)``. All source functions
-    are async and take keyword arguments only. The value of the last expression is returned,
-    and ``print`` output is captured. Variables persist between calls. Return compact,
-    aggregated data (not raw dumps) to keep the context small.
-    """
-    if ctx.deps.sandbox is None:
-        raise ModelRetry("Code mode is disabled for this flow; use call_tool instead.")
-    return await ctx.deps.sandbox.run(code)
+# =========================================================================== tools: sources
 
 
 async def call_tool(
-    ctx: RunContext[AgentDeps], source: str, tool: str, args: dict[str, Any] | None = None
+    ctx: RunContext[AgentDeps], source: str, tool: str, args: dict[str, Any] | None = None, reason: str = ""
 ) -> str:
-    """Call a single tool of a data source directly, e.g. source='crm', tool='list_accounts'."""
+    """Call one tool of a data source, e.g. source='crm', tool='list_accounts'.
+
+    Some tools need human approval (their policy is 'ask'): then the call is queued for a human and
+    ``reason`` is shown to them. Say why you want to make the call.
+    """
     with ctx.deps.recorder.timed("tool", f"{source}.{tool}", args=args or {}) as res:
         try:
             result = await ctx.deps.connectors.call(source, tool, args or {})
+        except ApprovalRequired as req:
+            msg = ctx.deps.hooks.request_approval(ctx.deps, req, reason)
+            res["approval"] = msg
+            return msg
         except Exception as e:
             res["_failed"] = True
             res["error"] = str(e)
@@ -67,162 +85,411 @@ async def call_tool(
     return preview(result, 20_000)
 
 
-async def wiki_search(ctx: RunContext[AgentDeps], query: str) -> str:
-    """Search the project knowledge base. Returns matching pages with a snippet."""
-    with ctx.deps.recorder.timed("wiki", f"Search knowledge base: {query}"):
-        hits = ctx.deps.wiki.search(query)
+async def run_code(ctx: RunContext[AgentDeps], code: str) -> str:
+    """Run a Python snippet in a sandbox where every data source is an importable module.
+
+    Use it to fetch from several sources at once and aggregate before looking at results:
+    ``import asyncio, crm, warehouse`` then ``await asyncio.gather(...)``. All functions are async
+    and take keyword arguments only. The value of the last expression is returned and ``print``
+    output is captured. Variables persist between calls. Return compact, aggregated data.
+    """
+    if ctx.deps.sandbox is None:
+        raise ModelRetry("Code mode is not enabled for this agent; use call_tool instead.")
+    return await ctx.deps.sandbox.run(code)
+
+
+# =========================================================================== tools: knowledge
+
+
+async def search_knowledge(ctx: RunContext[AgentDeps], query: str) -> str:
+    """Search all workspace files (facts, playbooks, rules, dashboards, ...). Returns paths and snippets."""
+    with ctx.deps.recorder.timed("knowledge", f"Search: {query}"):
+        hits = ctx.deps.store.search(query)
     if not hits:
-        return "No matching pages."
+        return "No matching files."
     return "\n".join(f"- {h.path} ({h.title}): …{h.snippet}…" for h in hits)
 
 
-async def wiki_read(ctx: RunContext[AgentDeps], page: str) -> str:
-    """Read a page of the project knowledge base, e.g. 'customers/copperleaf.md'."""
-    with ctx.deps.recorder.timed("wiki", f"Read {page}"):
-        content = ctx.deps.wiki.read(page)
-    return content if content is not None else f"Page {page!r} does not exist."
+async def read_page(ctx: RunContext[AgentDeps], path: str) -> str:
+    """Read a workspace file, e.g. 'customers/copperleaf.md' or 'playbooks/investigating.md'."""
+    with ctx.deps.recorder.timed("knowledge", f"Read {path}"):
+        try:
+            content = ctx.deps.store.read(path)
+        except InvalidPath as e:
+            raise ModelRetry(str(e)) from e
+    return content if content is not None else f"{path!r} does not exist."
 
 
-async def remember(ctx: RunContext[AgentDeps], page: str, title: str, content: str, reason: str) -> str:
-    """Propose an addition to the knowledge base (reviewed by a human before it is applied).
+async def propose_change(
+    ctx: RunContext[AgentDeps], path: str, content: str, reason: str, mode: str = "append"
+) -> str:
+    """Propose a change to a workspace file. Humans review it unless your policy allows applying it.
 
-    Use it when the user teaches you something durable: a customer context, a known issue,
-    a threshold, what is expected / not actionable, who owns what. ``content`` is a short,
-    self-contained markdown note that is appended to ``page``.
+    - Facts (``customers/x.md``, ``baselines.md``, …): durable knowledge. Use mode='append' to add a note.
+    - Rules (``rules/<name>.md``): one short binding statement. Front matter may set ``applies_to`` (list of
+      agent slugs) and ``expires`` (YYYY-MM-DD). Use when a human states something that must always hold.
+    - Playbooks (``playbooks/x.md``) and agent instructions (``agents/<slug>.md``): how work is done. Use
+      mode='replace' with the complete new content.
+    - Dashboards (``dashboards/x.yaml``) and eval cases (``evals/<agent>/x.yaml``): mode='replace' with full YAML.
+
+    ``reason`` explains why, citing what you observed or what the human said.
     """
-    learning = LearningProposal(page=page, title=title, content=content, reason=reason)
+    if mode not in ("append", "replace"):
+        raise ModelRetry("mode must be 'append' or 'replace'")
+    deps = ctx.deps
+    if deps.dry_run:
+        deps.recorder.note(
+            f"Would propose a change to {path} (eval run: not saved)", content=content, reason=reason
+        )
+        return "Noted (this is an evaluation run, so nothing is saved)."
+    try:
+        with deps.session_factory() as s:
+            proposal = deps.store.propose(
+                s,
+                path=path,
+                content=content,
+                mode=mode,
+                reason=reason,
+                source=deps.source,
+                source_ref=deps.source_ref,
+                agent=deps.agent.slug,
+            )
+            pid, rel = proposal.id, proposal.path
+    except (InvalidPath, DefinitionError) as e:
+        raise ModelRetry(f"The change was not accepted: {e}") from e
+    deps.proposals.append(pid)
+    outcome = deps.hooks.on_proposal(pid)
+    deps.recorder.note(
+        f"Proposed a change to {rel}", content=content, reason=reason, mode=mode, outcome=outcome
+    )
+    return outcome
+
+
+# =========================================================================== tools: dashboards
+
+
+def _dash_summary(rendered: dict[str, Any], max_rows: int = 40) -> str:
+    out = []
+    for v in rendered["variables"]:
+        out.append(f"variable {v['name']} = {v['value']!r}")
+    for p in rendered["panels"]:
+        spec = p["spec"]
+        out.append(f"\n## panel: {spec.get('title') or '(untitled)'} [{spec.get('viz')}]")
+        if p["error"]:
+            out.append(f"error: {p['error']}")
+            continue
+        from ..frames import Frame
+
+        out.append(summarize([Frame.model_validate(f) for f in p["frames"]], max_rows))
+    return "\n".join(out)
+
+
+async def list_dashboards(ctx: RunContext[AgentDeps]) -> str:
+    """List the project's dashboards with their variables and panels."""
+    dashes, errors = ctx.deps.store.dashboards()
+    if not dashes:
+        return "No dashboards."
+    lines = []
+    for d in dashes:
+        vars_ = ", ".join(f"${v.name}" for v in d.variables) or "none"
+        panels = "; ".join(p.title or p.viz for p in d.panels)
+        lines.append(f"- {d.slug}: {d.title} (variables: {vars_}) — panels: {panels}")
+    lines += [f"- {p}: INVALID ({e})" for p, e in errors.items()]
+    return "\n".join(lines)
+
+
+async def run_dashboard(
+    ctx: RunContext[AgentDeps], slug: str, variables: dict[str, Any] | None = None
+) -> str:
+    """Run every panel of a dashboard for the given variable values and return the data as compact tables.
+
+    Use it to go through a dashboard the way a person would, e.g. once per customer. Omitted
+    variables take their default (the first option).
+    """
+    try:
+        dash = ctx.deps.store.dashboard(slug)
+    except (KeyError, DefinitionError) as e:
+        raise ModelRetry(str(e)) from e
+    with ctx.deps.recorder.timed("dashboard", f"Run dashboard {slug}", variables=variables or {}):
+        rendered = await ctx.deps.queries.dashboard(dash, variables or {})
+    return _dash_summary(rendered)
+
+
+async def dashboard_options(ctx: RunContext[AgentDeps], slug: str, variable: str) -> str:
+    """The possible values of a dashboard variable (e.g. all customers), as JSON."""
+    try:
+        dash = ctx.deps.store.dashboard(slug)
+        var = next(v for v in dash.variables if v.name == variable)
+    except (KeyError, StopIteration, DefinitionError) as e:
+        raise ModelRetry(f"No variable {variable!r} on dashboard {slug!r}") from e
+    try:
+        return json.dumps(await ctx.deps.queries.variable_options(var, {}), default=str)
+    except QueryError as e:
+        raise ModelRetry(str(e)) from e
+
+
+# =========================================================================== tools: workspace
+
+
+async def recent_runs(ctx: RunContext[AgentDeps], agent: str | None = None, limit: int = 10) -> str:
+    """Recent runs of all agents (or one), newest first, with status and finding counts."""
     with ctx.deps.session_factory() as s:
-        project = s.merge(ctx.deps.project, load=True)
-        wiki = Wiki(ctx.deps.wiki.dir.parent, project)
-        proposal = wiki.propose(s, learning, source=ctx.deps.source, source_ref=ctx.deps.source_ref)
-        ctx.deps.proposals.append(proposal.id)
-        status = proposal.status
-    ctx.deps.recorder.note(f"Proposed knowledge update to {page}", content=content, reason=reason)
-    if status == "accepted":
-        return f"Saved to {page}."
-    return f"Proposed an update to {page}; it will be applied once a human approves it."
+        q = select(Run).where(Run.project_id == ctx.deps.project.id, Run.trigger != "eval")
+        if agent:
+            q = q.where(Run.agent == agent)
+        runs = s.scalars(q.order_by(Run.created_at.desc()).limit(min(limit, 50))).all()
+        lines = []
+        for r in runs:
+            n = len(
+                s.scalars(select(Finding.id).where(Finding.run_id == r.id, Finding.state != "resolved")).all()
+            )
+            lines.append(
+                f"- run {r.id} [{r.agent}] {r.created_at:%Y-%m-%d %H:%M} {r.status} ({n} open findings)"
+            )
+    return "\n".join(lines) or "No runs yet."
 
 
-# --------------------------------------------------------------------------- instructions
+async def read_run(ctx: RunContext[AgentDeps], run_id: int) -> str:
+    """A run's document, findings with human feedback, and comments."""
+    with ctx.deps.session_factory() as s:
+        run = s.get(Run, run_id)
+        if run is None or run.project_id != ctx.deps.project.id:
+            raise ModelRetry(f"Run {run_id} not found")
+        parts = [
+            f"# Run {run.id} of {run.agent} ({run.created_at:%Y-%m-%d}, {run.status})",
+            run.document or "",
+        ]
+        for f in s.scalars(select(Finding).where(Finding.run_id == run_id).order_by(Finding.position)):
+            fb = (
+                f" — feedback: {f.feedback}{': ' + f.feedback_note if f.feedback_note else ''}"
+                if f.feedback
+                else ""
+            )
+            parts.append(f"- finding `{f.key}` [{f.state}] {f.title} {f.labels}{fb}")
+        for c in s.scalars(select(Comment).where(Comment.run_id == run_id)):
+            parts.append(
+                f"- comment ({c.kind}) on {c.target_type} {('“' + c.quote + '” ') if c.quote else ''}: {c.body}"
+            )
+    return "\n".join(parts)[:20_000]
 
-_ROLE = {
-    "check": (
-        "You are an autonomous analyst running a recurring check for a product team. You look "
-        "across several systems, correlate signals, and surface what is unusual or actionable — "
-        "the way an experienced engineer, CSM or PM would when going through their dashboards. "
-        "Plain threshold alerts already exist; your value is in combining sources, explaining "
-        "*why* something matters, and staying quiet about noise."
-    ),
-    "training": (
-        "You are onboarding onto a new recurring check. Explore the data sources systematically, "
-        "learn what 'normal' looks like (baselines, typical ranges, seasonality, entity profiles), "
-        "and write it down as knowledge-base notes so future checks can tell normal from odd. "
-        "Do not report issues; produce durable, factual knowledge."
-    ),
-    "chat": (
-        "You are the analyst behind a briefing, answering follow-up questions (drill-down). "
-        "Investigate with the tools when needed, cite numbers and sources, and be concise. When "
-        "the user corrects you or shares context worth keeping, call `remember` to propose it for "
-        "the knowledge base."
-    ),
+
+async def recent_feedback(ctx: RunContext[AgentDeps], limit: int = 30) -> str:
+    """Recent human feedback across agents: finding ratings and comments, newest first."""
+    with ctx.deps.session_factory() as s:
+        pid = ctx.deps.project.id
+        items: list[tuple[Any, str]] = []
+        for f in s.scalars(
+            select(Finding).where(Finding.project_id == pid, Finding.feedback.is_not(None)).limit(limit)
+        ):
+            note = f": {f.feedback_note}" if f.feedback_note else ""
+            items.append(
+                (f.created_at, f"[{f.agent}] finding `{f.key}` {f.title!r} rated {f.feedback}{note}")
+            )
+        for c in s.scalars(select(Comment).where(Comment.project_id == pid).limit(limit)):
+            quote = f" on “{c.quote[:120]}”" if c.quote else ""
+            items.append((c.created_at, f"[{c.agent or '-'}] {c.kind} on {c.target_type}{quote}: {c.body}"))
+    items.sort(key=lambda x: x[0], reverse=True)
+    return "\n".join(f"- {t:%Y-%m-%d} {txt}" for t, txt in items[:limit]) or "No feedback yet."
+
+
+async def eval_results(ctx: RunContext[AgentDeps], limit: int = 5) -> str:
+    """Results of the most recent evaluation runs: which test cases pass and which checks fail."""
+    with ctx.deps.session_factory() as s:
+        evs = s.scalars(
+            select(EvalRun)
+            .where(EvalRun.project_id == ctx.deps.project.id)
+            .order_by(EvalRun.created_at.desc())
+            .limit(limit)
+        ).all()
+        lines = []
+        for e in evs:
+            lines.append(f"## eval run {e.id} ({e.created_at:%Y-%m-%d}, {e.status}) {e.summary}")
+            for r in e.results:
+                failed = [c["expectation"] for c in r.get("checks", []) if c.get("passed") is False]
+                lines.append(
+                    f"- {r['case']} [{r['variant']}]: {'pass' if r['passed'] else 'FAIL'} {failed or ''}"
+                )
+    return "\n".join(lines) or "No evaluations yet."
+
+
+# =========================================================================== tools: agents
+
+
+async def run_agent(ctx: RunContext[AgentDeps], slug: str, input: str) -> str:
+    """Hand a task to another agent of this project and wait for its document."""
+    if slug == ctx.deps.agent.slug:
+        raise ModelRetry("An agent cannot run itself.")
+    return await ctx.deps.hooks.run_child(ctx.deps, slug, input)
+
+
+TOOL_GROUPS: dict[str, list[Any]] = {
+    "sources": [call_tool],
+    "code": [run_code],
+    "knowledge": [search_knowledge, read_page, propose_change],
+    "dashboards": [list_dashboards, run_dashboard, dashboard_options],
+    "workspace": [recent_runs, read_run, recent_feedback, eval_results],
+    "agents": [run_agent],
 }
 
-_REPORT_STYLE = """\
-## How to write the report
-- Audience: a busy reader with two minutes. Lead with the conclusion. No filler.
-- `headline`: one sentence with the most important takeaway (or that all is well).
-- `insights`: only things that are actionable or genuinely noteworthy, most severe first. Each
-  needs concrete evidence with numbers and the source, a recommended action, and an honest
-  confidence. Prefer one insight that combines signals across sources over several fragments.
-- Reuse the `key` of a previous insight when it is the same underlying issue, so it is tracked
-  as ongoing rather than new.
-- `blocks`: pick 1-4 supporting views that help understand *this* situation (e.g. a time series
-  of the metric that moved, a table of affected entities, an entity health grid, KPI tiles).
-  Keep series short (<= 30 points). Do not include views that show nothing interesting.
-- `all_clear`: short phrases of what you checked and found fine.
-- `learnings`: durable facts that future runs should know (baselines, entity context, data
-  quirks). Not one-off observations. Each is reviewed by a human before it is saved.
+
+# =========================================================================== instructions
+
+MECHANICS = """\
+## How this workspace works (capabilities, not opinions)
+- You are an agent in a workspace shared by a team and other agents. Everything that shapes your
+  behavior is in files the team can edit: your instructions, playbooks (skills), binding rules and
+  facts. Follow them; when they conflict, rules win, then your instructions, then playbooks.
+- Your output is a markdown **document**. You can embed panels — live visualizations of data — as
+  fenced ```panel blocks containing YAML, for example:
+  ```panel
+  title: Daily active users, Copperleaf
+  viz: timeseries          # timeseries | bar | stat | table | status | text
+  query: {source: warehouse, tool: daily_usage, args: {account_id: copperleaf, days: 21}}
+  options: {unit: users, highlight_from: "2026-12-05"}
+  ```
+  Instead of `query`, use `data:` with inline rows (a list of objects) for numbers you computed.
+  The first time-like column is the x axis; numeric columns are series. `status` panels show one tile
+  per row, coloured by a `status` column (good | watch | critical | unknown). Only add panels that
+  help the reader; never more than the situation needs.
+- When the team teaches you something, or you learn something durable, use `propose_change`. Proposals
+  are reviewed by a human unless your policy allows applying them; say why in `reason`.
 """
 
 
-def build_instructions(
-    mode: Mode,
-    *,
-    project: Project,
-    flow: Flow | None,
-    wiki: Wiki,
-    connectors: ConnectorSet,
-    code_mode: bool,
-    today: date,
-    context: str = "",
-    guidance: str = "",
-) -> str:
-    parts = [_ROLE[mode], f"Today is {today.isoformat()} ({today.strftime('%A')})."]
-    parts.append(f"## Project: {project.name}\n{project.description}".strip())
-    if flow is not None:
-        flow_txt = f"## Flow: {flow.name}\n{flow.description}\n\n{flow.instructions}".strip()
-        if flow.audience:
-            flow_txt += f"\n\nAudience of the report: {flow.audience}"
-        parts.append(flow_txt)
-    if guidance:
-        parts.append(f"## Extra guidance for this run\n{guidance}")
-
+def _source_section(cs: ConnectorSet, code_mode: bool) -> str:
     src = ["## Data sources"]
-    for name, oc in sorted(connectors.connectors.items()):
-        src.append(f"- `{name}`: {oc.connector.description} ({len(oc.tools)} tools)")
-    for name, err in connectors.errors.items():
-        src.append(f"- `{name}`: UNAVAILABLE ({err}). Mention this as a data gap if it matters.")
-    if not connectors.connectors and not connectors.errors:
-        src.append("(no data sources configured)")
-    parts.append("\n".join(src))
-
-    if code_mode and connectors.connectors:
-        parts.append(
-            "## Code mode\nPrefer `run_code` for anything that needs more than one call: fetch "
-            "in parallel with `asyncio.gather`, aggregate in code and return a compact result. "
-            "Available modules and functions:\n```python\n" + code_mode_api_doc(connectors) + "\n```"
+    for name, oc in sorted(cs.connectors.items()):
+        asks = [t for t, p in oc.policy.items() if p == "ask"]
+        extra = f" — needs approval for: {', '.join(asks)}" if asks else ""
+        src.append(f"- `{name}`: {oc.connector.description} ({len(cs.visible_tools(name))} tools){extra}")
+    for name, err in cs.errors.items():
+        src.append(f"- `{name}`: UNAVAILABLE ({err}). Mention it as a data gap if it matters.")
+    if not cs.connectors and not cs.errors:
+        src.append("(no data sources)")
+    out = ["\n".join(src)]
+    if not cs.connectors:
+        return out[0]
+    if code_mode:
+        extra = {
+            "dashboards": [
+                "run(slug: str, variables: dict = {})  # -> [{title, viz, rows}] per panel",
+                "options(slug: str, variable: str)  # -> [{value, text}]",
+            ]
+        }
+        out.append(
+            "## Code mode\nPrefer `run_code` for anything that needs more than one call: fetch in parallel "
+            "with `asyncio.gather`, aggregate in code and return a compact result. Modules:\n```python\n"
+            + code_mode_api_doc(cs, extra)
+            + "\n```"
         )
     else:
-        catalogue = []
-        for name, oc in sorted(connectors.connectors.items()):
-            for t in oc.tools:
-                catalogue.append(
+        cat = []
+        for name in sorted(cs.connectors):
+            for t in cs.visible_tools(name):
+                cat.append(
                     f"- {name}.{t.name}: {t.description} params={json.dumps(t.parameters.get('properties', {}))}"
                 )
-        if catalogue:
-            parts.append("## Tools (use `call_tool`)\n" + "\n".join(catalogue))
+        out.append("## Tools (use `call_tool`)\n" + "\n".join(cat))
+    return "\n\n".join(out)
 
-    parts.append("## Knowledge base (shared by all flows of this project)\n" + wiki.render_for_prompt())
+
+def build_instructions(deps: AgentDeps, *, context: str = "") -> str:
+    a, store = deps.agent, deps.store
+    parts = [MECHANICS, f"Today is {deps.today.isoformat()} ({deps.today.strftime('%A')})."]
+    parts.append(f"## Project: {deps.project.name}\n{deps.project.description}".strip())
+
+    rules = store.active_rules(a.slug, deps.today)
+    if rules:
+        lines = [
+            f"- {r.body.strip()}" + (f" (until {r.expires})" if r.expires else "") + f" [{r.path}]"
+            for r in rules
+        ]
+        parts.append("## Rules (binding, set by the team)\n" + "\n".join(lines))
+
+    parts.append(f"## You are: {a.name}\n{a.description}\n\n{a.instructions}".strip())
+    if a.output.findings:
+        parts.append(
+            "Report things that need attention as `findings` as well as in the document. Reuse the key of a "
+            "previously reported finding for the same underlying issue."
+        )
+
+    for path in a.skills:
+        content = store.read(path)
+        if content is not None:
+            parts.append(f"<skill path={path!r}>\n{content.strip()}\n</skill>")
+    others = [i for i in store.list_files("playbook") if i.path not in a.skills]
+    if others and "knowledge" in a.tools:
+        parts.append(
+            "## Other playbooks (read with `read_page` when relevant)\n"
+            + "\n".join(f"- {i.path}: {i.title} — {i.summary}" for i in others)
+        )
+
+    if "sources" in a.tools or "code" in a.tools:
+        parts.append(_source_section(deps.connectors, deps.sandbox is not None))
+    if "dashboards" in a.tools:
+        dashes, _ = store.dashboards()
+        if dashes:
+            parts.append(
+                "## Dashboards (run with `run_dashboard`)\n"
+                + "\n".join(
+                    f"- {d.slug}: {d.title} — variables: {', '.join('$' + v.name for v in d.variables) or 'none'}; "
+                    f"{len(d.panels)} panels"
+                    for d in dashes
+                )
+            )
+    if "knowledge" in a.tools:
+        parts.append("## Facts (the team's shared knowledge)\n" + store.render_facts())
     if context:
         parts.append(context)
-    if mode == "check":
-        parts.append(_REPORT_STYLE)
     return "\n\n".join(parts)
 
 
-# --------------------------------------------------------------------------- factory
+# =========================================================================== factory
 
 
-def resolve_model(model: str, mode: Mode) -> Model | str:
+def resolve_model(model: str, agent: AgentDef) -> Model | str:
     if model == DEMO_MODEL:
         from ..demo.model import demo_model
 
-        return demo_model(mode)
+        return demo_model(agent.preset or "analyst")
     return model
 
 
-def build_agent[OutputT](
-    model: str, mode: Mode, output_type: type[OutputT], *, code_mode: bool
-) -> Agent[AgentDeps, OutputT]:
-    tools: list[Any] = [call_tool, wiki_search, wiki_read]
-    if code_mode:
-        tools.insert(0, run_code)
-    if mode == "chat":
-        tools.append(remember)
-    return Agent(
-        resolve_model(model, mode),
-        deps_type=AgentDeps,
-        output_type=output_type,
-        tools=tools,
-        retries=3,
+def build_agent(model: str, agent: AgentDef, *, chat: bool = False) -> Agent[AgentDeps, Any]:
+    tools: list[Any] = []
+    for group in agent.tools:
+        tools.extend(TOOL_GROUPS.get(group, []))
+    output: type[BaseModel] | type[str] = str if chat else output_model(agent.output)
+    pa: Agent[AgentDeps, Any] = Agent(
+        resolve_model(model, agent), deps_type=AgentDeps, output_type=output, tools=tools, retries=3
+    )
+
+    if not chat:
+
+        @pa.output_validator
+        def _validate(ctx: RunContext[AgentDeps], out: Any) -> Any:
+            try:
+                extract_panels(out.document)
+            except PanelProblem as e:
+                raise ModelRetry(str(e)) from e
+            schema = agent.output.schema_
+            if schema is not None and (missing := missing_required(schema, out.data)):
+                raise ModelRetry(f"`data` is missing required keys: {missing}")
+            return out
+
+    return pa
+
+
+async def resolve_panels(queries: QueryContext, document: str) -> list[dict[str, Any]]:
+    """Run the panels a document embeds, so the run keeps the data the reader saw."""
+    try:
+        specs = extract_panels(document)
+    except PanelProblem:
+        return []
+    return [await queries.panel(spec, {}) for spec in specs]
+
+
+def panel_from_query(query: QuerySpec, title: str = "", viz: str = "table") -> PanelSpec:
+    return PanelSpec.model_validate(
+        {"title": title, "viz": viz, "query": query.model_dump(exclude_none=True)}
     )

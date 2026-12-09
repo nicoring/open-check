@@ -3,7 +3,7 @@ import { Suspense } from 'react'
 import { Link, NavLink, Outlet } from 'react-router-dom'
 import { api } from '../api'
 import { useProjectId, useSystem } from '../hooks'
-import { ErrorNote, HealthDot, Icon, type IconName, Loading } from '../ui'
+import { ErrorNote, Icon, type IconName, Loading } from '../ui'
 import { cx } from '../lib'
 
 export function DemoBanner() {
@@ -21,15 +21,20 @@ export function DemoBanner() {
 export function ProjectLayout() {
   const pid = useProjectId()
   const projects = useQuery({ queryKey: ['projects'], queryFn: api.projects })
-  const proposals = useQuery({ queryKey: ['proposals', pid, 'pending'], queryFn: () => api.proposals(pid) })
+  const proposals = useQuery({ queryKey: ['proposals', pid, 'pending'], queryFn: () => api.proposals(pid), refetchInterval: 15_000 })
+  const actions = useQuery({ queryKey: ['actions', pid], queryFn: () => api.actions(pid), refetchInterval: 15_000 })
   const project = projects.data?.find((p) => p.id === pid)
+  const reviews = (proposals.data?.length ?? 0) + (actions.data?.filter((a) => a.status === 'pending').length ?? 0)
 
   const nav: { to: string; label: string; icon: IconName; end?: boolean; badge?: number }[] = [
-    { to: `/p/${pid}`, label: 'Briefing', icon: 'home', end: true },
-    { to: `/p/${pid}/flows`, label: 'Flows', icon: 'flow' },
+    { to: `/p/${pid}`, label: 'Home', icon: 'home', end: true },
+    { to: `/p/${pid}/agents`, label: 'Agents', icon: 'bot' },
+    { to: `/p/${pid}/dashboards`, label: 'Dashboards', icon: 'grid' },
     { to: `/p/${pid}/ask`, label: 'Ask', icon: 'chat' },
-    { to: `/p/${pid}/knowledge`, label: 'Knowledge', icon: 'book', badge: proposals.data?.length },
-    { to: `/p/${pid}/runs`, label: 'Runs', icon: 'pulse' },
+    { to: `/p/${pid}/review`, label: 'Review', icon: 'inbox', badge: reviews },
+    { to: `/p/${pid}/workspace`, label: 'Workspace', icon: 'book' },
+    { to: `/p/${pid}/evals`, label: 'Tests', icon: 'beaker' },
+    { to: `/p/${pid}/activity`, label: 'Activity', icon: 'pulse' },
     { to: `/p/${pid}/sources`, label: 'Sources', icon: 'plug' },
   ]
 
@@ -43,7 +48,6 @@ export function ProjectLayout() {
         <div className="px-3">
           <Link to="/" className="flex items-center justify-between rounded-lg border border-stone-200 px-3 py-2 text-sm hover:bg-stone-50" title="Switch project">
             <span className="flex min-w-0 items-center gap-2">
-              {project?.health ? <HealthDot health={project.health} /> : null}
               <span className="truncate font-medium">{project?.name ?? '…'}</span>
             </span>
             <Icon name="chevron" className="size-3.5 rotate-90 text-stone-400" />
@@ -65,7 +69,7 @@ export function ProjectLayout() {
               <Icon name={n.icon} className="size-4" />
               <span className="flex-1">{n.label}</span>
               {n.badge ? (
-                <span className="rounded-full bg-sky-600 px-1.5 py-0.5 text-[10px] font-semibold text-white" title={`${n.badge} knowledge updates to review`}>
+                <span className="rounded-full bg-sky-600 px-1.5 py-0.5 text-[10px] font-semibold text-white" title={`${n.badge} waiting for you`}>
                   {n.badge}
                 </span>
               ) : null}
@@ -97,7 +101,7 @@ export function ProjectLayout() {
         </div>
         <DemoBanner />
         <main className="min-h-0 flex-1 overflow-y-auto">
-          <div className="mx-auto max-w-6xl px-6 py-8">
+          <div className="mx-auto max-w-7xl px-6 py-8">
             {projects.isLoading ? <Loading /> : projects.error ? <ErrorNote error={projects.error} /> : (
               <Suspense fallback={<Loading />}>
                 <Outlet />

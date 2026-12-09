@@ -23,8 +23,9 @@ def settings(tmp_path: Path) -> Settings:
 
 
 @pytest.fixture
-def db() -> Database:
-    database = Database(None)
+def db(tmp_path: Path) -> Database:
+    # a file database like in production: the in-memory one is a single connection shared by threads
+    database = Database(tmp_path / "test.db")
     database.create_all()
     return database
 

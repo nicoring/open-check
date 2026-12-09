@@ -26,21 +26,33 @@ from pydantic_monty import (
 )
 
 from ..connectors.base import python_signature
-from ..connectors.registry import ConnectorSet
+from ..connectors.registry import ApprovalRequired, ConnectorSet
 from .trace import Recorder, preview
 
 MAX_HOST_CALLS = 400
 
 
-def code_mode_api_doc(connectors: ConnectorSet) -> str:
+HostFn = Callable[..., Awaitable[Any]]
+ApprovalHandler = Callable[[ApprovalRequired], Awaitable[str]]
+
+
+class CodeError(RuntimeError):
+    """The snippet failed (syntax / runtime error, timeout); the message is meant for the author."""
+
+
+def code_mode_api_doc(connectors: ConnectorSet, extra: dict[str, list[str]] | None = None) -> str:
     """The function catalogue shown to the model in its instructions."""
     lines = []
     for name, oc in sorted(connectors.connectors.items()):
         desc = oc.connector.description
         lines.append(f"# module `{name}`{' — ' + desc if desc else ''}")
-        for t in oc.tools:
+        for t in connectors.visible_tools(name):
             doc = (t.description or "").strip().splitlines()
             lines.append(f"await {name}.{python_signature(t)}" + (f"  # {doc[0]}" if doc else ""))
+        lines.append("")
+    for name, sigs in (extra or {}).items():
+        lines.append(f"# module `{name}`")
+        lines.extend(f"await {name}.{sig}" for sig in sigs)
         lines.append("")
     return "\n".join(lines).strip()
 
@@ -56,6 +68,8 @@ class CodeSandbox:
         *,
         timeout_s: float = 60.0,
         max_output_chars: int = 20_000,
+        extra_modules: dict[str, dict[str, HostFn]] | None = None,
+        on_approval: ApprovalHandler | None = None,
     ) -> None:
         self._pool = pool
         self._connectors = connectors
@@ -64,6 +78,10 @@ class CodeSandbox:
         self._max_output = max_output_chars
         self._session: AsyncMontySession | None = None
         self._calls = 0
+        self._extra = extra_modules or {}
+        self._on_approval = on_approval
+        self._lock = asyncio.Lock()
+        """A session runs one snippet at a time; parallel tool calls queue up."""
 
     def _host_fn(self, source: str, tool: str) -> Callable[..., Awaitable[Any]]:
         async def fn(*args: Any, **kwargs: Any) -> Any:
@@ -73,17 +91,40 @@ class CodeSandbox:
             if self._calls > MAX_HOST_CALLS:
                 raise RuntimeError("Too many tool calls in one code execution")
             with self._recorder.timed("tool", f"{source}.{tool}", args=kwargs) as res:
-                result = await self._connectors.call(source, tool, kwargs)
+                try:
+                    result = await self._connectors.call(source, tool, kwargs)
+                except ApprovalRequired as req:
+                    if self._on_approval is None:
+                        raise RuntimeError(str(req)) from None
+                    result = await self._on_approval(req)
+                    res["approval"] = result
+                    return result
                 res["result_preview"] = preview(result, 400)
             return result
 
         return fn
 
+    def _wrap_extra(self, fn: HostFn) -> HostFn:
+        async def wrapped(*args: Any, **kwargs: Any) -> Any:
+            if args:
+                raise TypeError("keyword arguments only")
+            self._calls += 1
+            if self._calls > MAX_HOST_CALLS:
+                raise RuntimeError("Too many calls in one code execution")
+            return await fn(**kwargs)
+
+        return wrapped
+
     def _modules(self) -> dict[str, ExternalModule]:
-        return {
-            name: ExternalModule({t.name: self._host_fn(name, t.name) for t in oc.tools})
-            for name, oc in self._connectors.connectors.items()
+        mods = {
+            name: ExternalModule(
+                {t.name: self._host_fn(name, t.name) for t in self._connectors.visible_tools(name)}
+            )
+            for name in self._connectors.connectors
         }
+        for name, fns in self._extra.items():
+            mods[name] = ExternalModule({k: self._wrap_extra(f) for k, f in fns.items()})
+        return mods
 
     async def _ensure_session(self) -> AsyncMontySession:
         if self._session is None:
@@ -113,32 +154,43 @@ class CodeSandbox:
             with contextlib.suppress(MontyError):
                 await session.__aexit__(None, None, None)
 
+    async def evaluate(self, code: str) -> tuple[Any, str]:
+        """Execute ``code``; return (value of the last expression, printed output).
+
+        Raises :class:`CodeError` with a message meant for whoever wrote the code.
+        """
+        async with self._lock:
+            return await self._evaluate(code)
+
+    async def _evaluate(self, code: str) -> tuple[Any, str]:
+        self._calls = 0
+        out = CollectString(max_bytes=self._max_output * 4)
+        try:
+            session = await self._ensure_session()
+            value = await asyncio.wait_for(
+                session.feed_run(code, print_callback=out), timeout=self._timeout_s + 10
+            )
+        except (MontyRuntimeError, MontySyntaxError) as e:
+            raise CodeError(e.display(), out.output) from e
+        except (MontyCrashedError, TimeoutError) as e:
+            await self._close()  # session is lost; next call gets a fresh one
+            raise CodeError(f"Execution aborted (timeout or crash): {e}", out.output) from e
+        except MontyError as e:
+            raise CodeError(str(e), out.output) from e
+        return value, out.output
+
     async def run(self, code: str) -> str:
         """Execute ``code`` and return a textual result for the model."""
-        self._calls = 0
         with self._recorder.timed("code", "Run analysis code", code=code) as res:
-            out = CollectString(max_bytes=self._max_output * 4)
             try:
-                session = await self._ensure_session()
-                value = await asyncio.wait_for(
-                    session.feed_run(code, print_callback=out), timeout=self._timeout_s + 10
-                )
-            except (MontyRuntimeError, MontySyntaxError) as e:
+                value, stdout = await self.evaluate(code)
+            except CodeError as e:
                 res["_failed"] = True
-                res["error"] = e.display()
-                return _fmt(out.output, None, e.display(), self._max_output)
-            except (MontyCrashedError, TimeoutError) as e:
-                await self._close()  # session is lost; next call gets a fresh one
-                res["_failed"] = True
-                res["error"] = f"Execution aborted: {e}"
-                return _fmt(out.output, None, f"Execution aborted (timeout or crash): {e}", self._max_output)
-            except MontyError as e:
-                res["_failed"] = True
-                res["error"] = str(e)
-                return _fmt(out.output, None, str(e), self._max_output)
-            res["stdout"] = out.output[:2000]
+                res["error"] = e.args[0]
+                return _fmt(e.args[1] if len(e.args) > 1 else "", None, e.args[0], self._max_output)
+            res["stdout"] = stdout[:2000]
             res["result_preview"] = preview(value, 1500)
-            return _fmt(out.output, value, None, self._max_output)
+            return _fmt(stdout, value, None, self._max_output)
 
 
 def _fmt(stdout: str, value: Any, error: str | None, limit: int) -> str:

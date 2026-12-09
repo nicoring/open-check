@@ -1,44 +1,54 @@
 import { useQuery } from '@tanstack/react-query'
+import { useState } from 'react'
 import { api } from '../api'
-import { Card, ErrorNote, Loading, PageHeader } from '../ui'
-import { RunTable } from './Flow'
-import { compact } from '../lib'
+import { RunList } from '../components/runs'
+import { Card, Loading, PageHeader, SectionTitle } from '../ui'
+import { inputCls } from '../lib'
 import { useProjectId } from '../hooks'
+import { RevisionList } from './Knowledge'
 
-export function RunsPage() {
+export function ActivityPage() {
   const pid = useProjectId()
+  const [agent, setAgent] = useState('')
+  const [evals, setEvals] = useState(false)
+  const agents = useQuery({ queryKey: ['agents', pid], queryFn: () => api.agents(pid) })
   const runs = useQuery({
-    queryKey: ['projectRuns', pid],
-    queryFn: () => api.projectRuns(pid),
-    refetchInterval: (q) => (q.state.data?.some((r) => r.status === 'queued' || r.status === 'running') ? 2000 : 15_000),
+    queryKey: ['runs', pid, agent, evals],
+    queryFn: () => api.runs(pid, { agent: agent || undefined, include_evals: evals, limit: 200 }),
+    refetchInterval: (q) => (q.state.data?.some((r) => r.status === 'running' || r.status === 'queued') ? 2000 : 15_000),
   })
-  if (runs.isLoading) return <Loading />
-  if (runs.error) return <ErrorNote error={runs.error} />
-  const all = runs.data ?? []
-  const done = all.filter((r) => r.status === 'succeeded' || r.status === 'failed')
-  const failed = all.filter((r) => r.status === 'failed').length
-  const tokens = all.reduce((a, r) => a + (r.usage.input_tokens ?? 0) + (r.usage.output_tokens ?? 0), 0)
-  const durations = done
-    .filter((r) => r.started_at && r.finished_at)
-    .map((r) => new Date(r.finished_at!).getTime() - new Date(r.started_at!).getTime())
-  const avg = durations.length ? durations.reduce((a, b) => a + b, 0) / durations.length / 1000 : 0
+  const history = useQuery({ queryKey: ['history', pid, 'all'], queryFn: () => api.history(pid) })
   return (
     <div>
-      <PageHeader title="Runs" subtitle="Every agent run of this project, with its trace, cost and outcome." />
-      <div className="mb-6 grid grid-cols-2 gap-3 sm:grid-cols-4">
-        {[
-          ['Runs (last 50)', String(all.length)],
-          ['Failed', String(failed)],
-          ['Avg duration', `${avg.toFixed(1)} s`],
-          ['Tokens', compact(tokens)],
-        ].map(([k, v]) => (
-          <Card key={k} className="p-4">
-            <div className="text-xs text-stone-500">{k}</div>
-            <div className="mt-1 text-lg font-semibold tabular-nums">{v}</div>
-          </Card>
-        ))}
+      <PageHeader title="Activity" subtitle="Every run of every agent, and every change to the workspace." />
+      <div className="grid gap-8 lg:grid-cols-5">
+        <section className="lg:col-span-3">
+          <SectionTitle
+            action={
+              <span className="flex items-center gap-3">
+                <label className="flex items-center gap-1.5 text-xs text-stone-600">
+                  <input type="checkbox" checked={evals} onChange={(e) => setEvals(e.target.checked)} /> test runs
+                </label>
+                <select className={inputCls + ' w-48 py-1 text-xs'} value={agent} onChange={(e) => setAgent(e.target.value)}>
+                  <option value="">All agents</option>
+                  {agents.data?.agents.map((a) => (
+                    <option key={a.slug} value={a.slug}>
+                      {a.name}
+                    </option>
+                  ))}
+                </select>
+              </span>
+            }
+          >
+            Runs
+          </SectionTitle>
+          {runs.isLoading ? <Loading /> : <RunList runs={runs.data ?? []} showAgent />}
+        </section>
+        <section className="lg:col-span-2">
+          <SectionTitle>Workspace changes</SectionTitle>
+          <Card className="p-4">{history.isLoading ? <Loading /> : <RevisionList revisions={(history.data ?? []).slice(0, 50)} showPath />}</Card>
+        </section>
       </div>
-      <RunTable projectId={pid} runs={all} showFlow />
     </div>
   )
 }
