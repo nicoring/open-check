@@ -2,15 +2,16 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { api, type Agent, type Autonomy, type Policy, type Trigger } from '../api'
+import { Diff, ProposalCard } from '../components/proposals'
 import { DocumentView } from '../components/document'
 import { FindingCard } from '../components/findings'
 import { AskDrawer, RunButton, RunList, RunProgress } from '../components/runs'
-import { Button, Card, EmptyState, ErrorNote, Field, Icon, Loading, PageHeader, SectionTitle } from '../ui'
+import { Button, Card, EmptyState, ErrorNote, Field, Icon, Loading, Markdown, PageHeader, SectionTitle } from '../ui'
 import { cx, findingRank, inputCls, relTime } from '../lib'
 import { useProjectId, useSystem } from '../hooks'
 import { EvalCaseList } from './Evals'
 
-type Tab = 'output' | 'runs' | 'tests' | 'configure'
+type Tab = 'output' | 'how' | 'runs' | 'tests' | 'configure'
 
 export function AgentPage() {
   const pid = useProjectId()
@@ -24,6 +25,7 @@ export function AgentPage() {
   const a = agent.data!
   const tabs: { id: Tab; label: string }[] = [
     { id: 'output', label: 'Latest output' },
+    { id: 'how', label: 'Goal & approach' },
     { id: 'runs', label: 'Runs' },
     { id: 'tests', label: `Tests (${a.eval_cases})` },
     { id: 'configure', label: 'Configure' },
@@ -40,7 +42,12 @@ export function AgentPage() {
             {a.next_run_at ? <span className="text-xs">next run {relTime(a.next_run_at)}</span> : null}
           </span>
         }
-        actions={<RunButton projectId={pid} agent={a.slug} withInput onStarted={setRunning} />}
+        actions={
+          <span className="flex items-start gap-2">
+            <ReflectButton agent={a} projectId={pid} onStarted={setRunning} />
+            <RunButton projectId={pid} agent={a.slug} withInput onStarted={setRunning} />
+          </span>
+        }
       />
       {running ? (
         <div className="mb-6">
@@ -59,9 +66,10 @@ export function AgentPage() {
         ))}
       </div>
       {tab === 'output' ? <OutputTab agent={a} projectId={pid} /> : null}
+      {tab === 'how' ? <HowTab agent={a} projectId={pid} onReflect={setRunning} /> : null}
       {tab === 'runs' ? <RunsTab agent={a} projectId={pid} /> : null}
       {tab === 'tests' ? <EvalCaseList projectId={pid} agent={a.slug} /> : null}
-      {tab === 'configure' ? <ConfigureTab key={a.path + a.instructions.length} agent={a} projectId={pid} /> : null}
+      {tab === 'configure' ? <ConfigureTab key={[a.path, a.goal.length, a.approach.length, a.instructions.length].join(':')} agent={a} projectId={pid} /> : null}
     </div>
   )
 }
@@ -146,6 +154,130 @@ function OutputTab({ agent, projectId }: { agent: Agent; projectId: number }) {
   )
 }
 
+function ReflectButton({ agent, projectId, onStarted }: { agent: Agent; projectId: number; onStarted?: (id: number) => void }) {
+  const qc = useQueryClient()
+  const m = useMutation({
+    mutationFn: () => api.reflect(projectId, agent.slug),
+    onSuccess: (r) => {
+      void qc.invalidateQueries()
+      onStarted?.(r.id)
+    },
+  })
+  return (
+    <span className="inline-flex flex-col items-end gap-1">
+      <Button icon="sparkle" loading={m.isPending} onClick={() => m.mutate()} title="Review recent runs, feedback and test results, and improve the approach">
+        Reflect now
+      </Button>
+      {m.error ? <span className="text-xs text-critical-ink">{(m.error as Error).message}</span> : null}
+    </span>
+  )
+}
+
+/** The agent's goal (yours), its learned approach, and how that approach evolved. */
+function HowTab({ agent, projectId, onReflect }: { agent: Agent; projectId: number; onReflect: (id: number) => void }) {
+  const learning = useQuery({ queryKey: ['learning', projectId, agent.slug], queryFn: () => api.learning(projectId, agent.slug) })
+  const [, setParams] = useSearchParams()
+  const l = learning.data
+  const policy = AUTONOMY.find((x) => x.key === agent.policy.approach)?.label ?? agent.policy.approach
+  return (
+    <div className="grid gap-8 lg:grid-cols-5">
+      <div className="space-y-6 lg:col-span-3">
+        <section>
+          <SectionTitle action={<span className="text-xs text-stone-500">set by you · the agent never changes it</span>}>Goal</SectionTitle>
+          <Card className="p-5">
+            {agent.goal ? (
+              <Markdown>{agent.goal}</Markdown>
+            ) : (
+              <p className="text-sm text-stone-500">
+                No goal yet. Write down what you care about —{' '}
+                <button className="text-sky-700 hover:underline" onClick={() => setParams({ tab: 'configure' })}>
+                  in Configure
+                </button>
+                .
+              </p>
+            )}
+          </Card>
+        </section>
+        <section>
+          <SectionTitle action={<span className="text-xs text-stone-500">learned · its changes: {policy.toLowerCase()}</span>}>Approach</SectionTitle>
+          <Card className="p-5">
+            {agent.approach ? (
+              <Markdown>{agent.approach}</Markdown>
+            ) : (
+              <p className="text-sm text-stone-500">No approach yet: the agent works from its goal and notes, and proposes an approach when it reflects.</p>
+            )}
+          </Card>
+        </section>
+        {agent.instructions ? (
+          <section>
+            <SectionTitle>Notes</SectionTitle>
+            <Card className="p-5">
+              <Markdown>{agent.instructions}</Markdown>
+            </Card>
+          </section>
+        ) : null}
+      </div>
+      <div className="space-y-6 lg:col-span-2">
+        <section>
+          <SectionTitle>Reflection</SectionTitle>
+          <Card className="space-y-3 p-4 text-sm">
+            <p className="text-stone-600">
+              When it reflects, the agent reads its recent runs, your feedback and corrections, approvals and test results, then improves its approach and
+              tidies its memory (merging notes, folding its rules into the approach). Changes to the goal always wait for you.
+            </p>
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-stone-500">
+              <span>
+                {agent.learning.reflect ? (
+                  <>
+                    Scheduled <code className="font-mono">{agent.learning.reflect}</code> (UTC)
+                    {agent.next_reflection_at ? ` · next ${relTime(agent.next_reflection_at)}` : ''}
+                  </>
+                ) : (
+                  'Only on demand'
+                )}
+                {agent.last_reflection ? ` · last ${relTime(agent.last_reflection.created_at)}` : ''}
+              </span>
+              <ReflectButton agent={agent} projectId={projectId} onStarted={onReflect} />
+            </div>
+          </Card>
+        </section>
+        {l?.pending.length ? (
+          <section className="space-y-2">
+            <SectionTitle>Waiting for you ({l.pending.length})</SectionTitle>
+            {l.pending.map((p) => (
+              <ProposalCard key={p.id} proposal={p} projectId={projectId} />
+            ))}
+          </section>
+        ) : null}
+        <section>
+          <SectionTitle>How the approach evolved</SectionTitle>
+          {learning.isLoading ? <Loading /> : null}
+          {l && !l.approach_history.length ? <Card className="p-4 text-sm text-stone-500">No changes yet.</Card> : null}
+          <div className="space-y-3">
+            {l?.approach_history.map((c) => (
+              <Card key={c.revision_id} className="space-y-2 p-4">
+                <div className="flex flex-wrap items-center gap-x-2 text-xs text-stone-500">
+                  <span className="font-medium text-stone-700">{c.author.startsWith('agent:') ? 'The agent' : c.author === 'system' ? 'Setup' : 'You'}</span>
+                  <span>· {relTime(c.created_at)}</span>
+                  {c.proposal_id ? <span>· proposal #{c.proposal_id}</span> : null}
+                </div>
+                {c.reason ? <p className="text-sm text-stone-700">{c.reason}</p> : null}
+                <Diff before={c.before} after={c.after} />
+              </Card>
+            ))}
+          </div>
+        </section>
+        {l?.reflections.length ? (
+          <section>
+            <SectionTitle>Reflections</SectionTitle>
+            <RunList runs={l.reflections} showAgent={false} />
+          </section>
+        ) : null}
+      </div>
+    </div>
+  )
+}
+
 function RunsTab({ agent, projectId }: { agent: Agent; projectId: number }) {
   const runs = useQuery({ queryKey: ['runs', projectId, agent.slug], queryFn: () => api.runs(projectId, { agent: agent.slug, limit: 100 }) })
   if (runs.isLoading) return <Loading />
@@ -164,10 +296,11 @@ const TOOL_GROUPS: { key: string; label: string; hint: string }[] = [
 ]
 
 const POLICY_KINDS: { key: keyof Policy; label: string }[] = [
+  { key: 'approach', label: 'Its approach' },
   { key: 'facts', label: 'Facts' },
   { key: 'rules', label: 'Rules' },
   { key: 'playbooks', label: 'Playbooks' },
-  { key: 'instructions', label: 'Its own instructions' },
+  { key: 'instructions', label: 'Its notes & settings' },
   { key: 'dashboards', label: 'Dashboards & queries' },
   { key: 'evals', label: 'Test cases' },
 ]
@@ -188,7 +321,11 @@ function ConfigureTab({ agent, projectId }: { agent: Agent; projectId: number })
   const project = useQuery({ queryKey: ['project', projectId], queryFn: () => api.project(projectId) })
   const [name, setName] = useState(agent.name)
   const [description, setDescription] = useState(agent.description)
+  const [goal, setGoal] = useState(agent.goal)
+  const [approach, setApproach] = useState(agent.approach)
   const [instructions, setInstructions] = useState(agent.instructions)
+  const [reflect, setReflect] = useState(agent.learning.reflect ?? '')
+  const [lookback, setLookback] = useState(agent.learning.lookback_days)
   const [tools, setTools] = useState(agent.tools)
   const [sources, setSources] = useState(agent.sources)
   const [skills, setSkills] = useState(agent.skills)
@@ -206,7 +343,10 @@ function ConfigureTab({ agent, projectId }: { agent: Agent; projectId: number })
       api.updateAgent(projectId, agent.slug, {
         name,
         description,
+        goal,
+        approach,
         instructions,
+        learning: { reflect: reflect.trim() || null, lookback_days: lookback },
         tools,
         sources,
         skills,
@@ -263,8 +403,17 @@ function ConfigureTab({ agent, projectId }: { agent: Agent; projectId: number })
               <input className={inputCls} value={description} onChange={(e) => setDescription(e.target.value)} />
             </Field>
           </div>
-          <Field label="Instructions" hint="What this agent is for, who reads its output, what good looks like. Markdown. This is the body of the agent file.">
-            <textarea className={cx(inputCls, 'min-h-[40vh] font-mono text-[13px] leading-relaxed')} value={instructions} onChange={(e) => setInstructions(e.target.value)} />
+          <Field label="Goal" hint="What you care about: the outcome, what matters most (in order), what you don't need, what good looks like. Only you change it.">
+            <textarea className={cx(inputCls, 'min-h-[22vh] font-mono text-[13px] leading-relaxed')} value={goal} onChange={(e) => setGoal(e.target.value)} />
+          </Field>
+          <Field
+            label="Approach"
+            hint="How it goes about the goal, step by step: what to check, where, in which order, which exceptions. Start with how you would do it; the agent improves it from your feedback, within the policy below."
+          >
+            <textarea className={cx(inputCls, 'min-h-[28vh] font-mono text-[13px] leading-relaxed')} value={approach} onChange={(e) => setApproach(e.target.value)} />
+          </Field>
+          <Field label="Notes (optional)" hint="Anything else: background, who reads the output, tone.">
+            <textarea className={cx(inputCls, 'font-mono text-[13px] leading-relaxed')} rows={instructions ? 6 : 2} value={instructions} onChange={(e) => setInstructions(e.target.value)} />
           </Field>
         </Card>
 
@@ -292,7 +441,8 @@ function ConfigureTab({ agent, projectId }: { agent: Agent; projectId: number })
           <h3 className="text-sm font-semibold">What it may change on its own</h3>
           <p className="text-xs text-stone-500">
             Agents propose changes to workspace files. Choose per kind whether you review them, whether they apply when this agent's tests still pass, or
-            whether they apply directly. Every change is versioned and can be undone.
+            whether they apply directly. Every change is versioned and can be undone. Its goal, removing files, and widening its own permissions always
+            wait for you.
           </p>
           <div className="grid gap-2 sm:grid-cols-2">
             {POLICY_KINDS.map((k) => (
@@ -408,6 +558,19 @@ function ConfigureTab({ agent, projectId }: { agent: Agent; projectId: number })
               After agent
             </Button>
           </div>
+        </Card>
+
+        <Card className="space-y-3 p-5">
+          <h3 className="text-sm font-semibold">Reflection</h3>
+          <p className="text-xs text-stone-500">
+            The agent reviews its recent runs and your feedback, then improves its approach and memory. You can also reflect by hand from the agent page.
+          </p>
+          <Field label="Schedule (cron, UTC)" hint="Empty: only on demand. e.g. 0 5 * * 1 is Mondays at 05:00 UTC.">
+            <input className={cx(inputCls, 'font-mono')} value={reflect} placeholder="0 5 * * 1" onChange={(e) => setReflect(e.target.value)} />
+          </Field>
+          <Field label="First reflection looks back (days)" hint="Later reflections look at what happened since the previous one.">
+            <input type="number" className={inputCls} min={1} max={90} value={lookback} onChange={(e) => setLookback(Number(e.target.value))} />
+          </Field>
         </Card>
 
         <Card className="space-y-3 p-5">

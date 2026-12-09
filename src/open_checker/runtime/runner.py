@@ -7,10 +7,11 @@ import json
 import logging
 from collections.abc import AsyncGenerator, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
-from datetime import date
+from dataclasses import dataclass, field
+from datetime import date, timedelta
 from typing import Any
 
-from pydantic_ai import UsageLimits
+from pydantic_ai import DeferredToolRequests, DeferredToolResults, ToolDenied, UsageLimits
 from pydantic_ai.messages import ModelMessagesTypeAdapter
 from pydantic_core import to_jsonable_python
 from pydantic_monty import AsyncMonty
@@ -20,7 +21,7 @@ from sqlalchemy.orm import Session
 from ..config import Settings
 from ..connectors.registry import ApprovalRequired, ConnectorSet
 from ..db import Database, utcnow
-from ..knowledge.defs import AgentDef, DefinitionError, kind_of
+from ..knowledge.defs import AgentDef, DefinitionError, agent_sections_changed, kind_of, parse_agent
 from ..knowledge.store import Store
 from ..models import (
     ActionRequest,
@@ -28,6 +29,7 @@ from ..models import (
     Comment,
     Connector,
     Conversation,
+    EvalRun,
     Finding,
     Project,
     Proposal,
@@ -44,6 +46,10 @@ log = logging.getLogger(__name__)
 
 MAX_CHAIN_DEPTH = 3
 CHAT_AGENT = "analyst"
+NOT_TASK_RUNS = ("eval", "reflect")
+"""Runs that are not the agent doing its task: they don't carry findings forward or chain."""
+AUTONOMY_ORDER = ("suggest", "auto_if_evals", "auto")
+USAGE_KEYS = ("requests", "tool_calls", "input_tokens", "output_tokens", "source_calls")
 POLICY_FIELD = {
     "fact": "facts",
     "rule": "rules",
@@ -57,6 +63,35 @@ POLICY_FIELD = {
 
 class AgentNotFound(LookupError):
     pass
+
+
+@dataclass
+class Resume:
+    """What a paused run needs to continue once its approval requests are decided."""
+
+    history: list[Any]
+    results: DeferredToolResults
+    calls: list[dict[str, Any]] = field(default_factory=list)
+    usage: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class _Job:
+    run_id: int
+    project: Project
+    store: Store
+    agent: AgentDef
+    rows: list[Connector]
+    recorder: Recorder
+    model: str
+    prompt: str
+    context: str
+    snapshot: dict[str, Any] | None
+    today: date
+    dry_run: bool
+    depth: int
+    reflect: bool
+    resume: Resume | None
 
 
 class Runtime:
@@ -91,9 +126,16 @@ class Runtime:
         self._pool = None
 
     def _recover_interrupted(self) -> None:
-        from ..models import EvalRun
-
+        resumable: list[int] = []
         with self.db.session() as s:
+            for run in s.scalars(select(Run).where(Run.status == "waiting")):
+                pending = s.scalars(
+                    select(ActionRequest.id).where(
+                        ActionRequest.run_id == run.id, ActionRequest.status == "pending"
+                    )
+                ).first()
+                if pending is None:  # everything was decided, but we stopped before resuming
+                    resumable.append(run.id)
             for run in s.scalars(select(Run).where(Run.status.in_(["queued", "running"]))):
                 run.status, run.error, run.finished_at = (
                     "failed",
@@ -104,6 +146,8 @@ class Runtime:
                 msg.status, msg.content = "error", "Interrupted by a server restart. Please ask again."
             for ev in s.scalars(select(EvalRun).where(EvalRun.status.in_(["queued", "running"]))):
                 ev.status, ev.error = "failed", "Interrupted by a server restart."
+        for run_id in resumable:
+            self.spawn(self.resume_run(run_id))
 
     def spawn(self, coro: Any) -> None:
         """Run ``coro`` in the background on the runtime's loop (safe to call from any thread)."""
@@ -235,7 +279,7 @@ class Runtime:
                 Run.project_id == project_id,
                 Run.agent == agent.slug,
                 Run.status == "succeeded",
-                Run.trigger != "eval",
+                Run.trigger.not_in(NOT_TASK_RUNS),
             )
             .order_by(Run.created_at.desc())
             .limit(1)
@@ -281,6 +325,7 @@ class Runtime:
         snapshot: dict[str, Any] | None = None,
         today: date | None = None,
         dry_run: bool = False,
+        resume: Resume | None = None,
     ) -> None:
         recorder = Recorder(self._event_sink(run_id))
         try:
@@ -291,28 +336,38 @@ class Runtime:
                 assert project is not None
                 store = self.store(project).with_overrides(overrides or {})
                 agent = store.agent(run.agent)
-                run.status, run.started_at = "running", utcnow()
-                rows = self.connector_rows(s, project.id, agent.sources)
-                context = "" if dry_run else self._context(s, project.id, agent)
+                reflect = run.trigger == "reflect"
+                run.status = "running"
+                run.started_at = run.started_at or utcnow()
+                rows = [] if reflect else self.connector_rows(s, project.id, agent.sources)
+                if reflect:
+                    context = self.reflection_digest(s, store, agent, run)
+                else:
+                    context = "" if dry_run else self._context(s, project.id, agent)
+                    if run.input:
+                        context += f"\n\n## Input for this run (trigger: {run.trigger})\n{run.input}"
                 depth = self._depth(s, run)
-                if run.input:
-                    context += f"\n\n## Input for this run (trigger: {run.trigger})\n{run.input}"
                 s.expunge(project)
-                model, prompt = run.model, run.input or "Run now."
+                default_prompt = "Reflect on your recent work now." if reflect else "Run now."
+                model, prompt = run.model, run.input or default_prompt
             await self._run_agent(
-                run_id,
-                project,
-                store,
-                agent,
-                rows,
-                recorder,
-                model,
-                prompt,
-                context,
-                snapshot,
-                today or self.today(),
-                dry_run,
-                depth,
+                _Job(
+                    run_id=run_id,
+                    project=project,
+                    store=store,
+                    agent=agent,
+                    rows=rows,
+                    recorder=recorder,
+                    model=model,
+                    prompt=prompt,
+                    context=context,
+                    snapshot=snapshot,
+                    today=today or self.today(),
+                    dry_run=dry_run,
+                    depth=depth,
+                    reflect=reflect,
+                    resume=resume,
+                )
             )
         except asyncio.CancelledError:
             self._fail_run(run_id, "Cancelled.")
@@ -322,28 +377,14 @@ class Runtime:
             recorder.add(Step("error", "Run failed", {"error": f"{type(e).__name__}: {e}"}, ok=False))
             self._fail_run(run_id, f"{type(e).__name__}: {e}")
 
-    async def _run_agent(
-        self,
-        run_id: int,
-        project: Project,
-        store: Store,
-        agent: AgentDef,
-        rows: list[Connector],
-        recorder: Recorder,
-        model: str,
-        prompt: str,
-        context: str,
-        snapshot: dict[str, Any] | None,
-        today: date,
-        dry_run: bool,
-        depth: int,
-    ) -> None:
-        async with ConnectorSet(rows, replay=snapshot) as cs:
+    async def _run_agent(self, job: _Job) -> None:
+        agent, store, recorder, resume = job.agent, job.store, job.recorder, job.resume
+        async with ConnectorSet(job.rows, replay=job.snapshot) as cs:
             for name, err in cs.errors.items():
                 recorder.add(Step("error", f"Source {name} unavailable", {"error": err}, ok=False))
             qc = QueryContext(cs, store, self.pool, recorder, self.settings.code_mode_timeout_s)
             deps = AgentDeps(
-                project=project,
+                project=job.project,
                 agent=agent,
                 store=store,
                 connectors=cs,
@@ -351,12 +392,13 @@ class Runtime:
                 recorder=recorder,
                 session_factory=self.db.session,
                 hooks=self,
-                today=today,
-                run_id=run_id,
-                source="run",
-                source_ref=str(run_id),
-                dry_run=dry_run,
-                depth=depth,
+                today=job.today,
+                run_id=job.run_id,
+                source="reflect" if job.reflect else "run",
+                source_ref=str(job.run_id),
+                dry_run=job.dry_run,
+                depth=job.depth,
+                reflect=job.reflect,
             )
             sandbox_cm = (
                 CodeSandbox(
@@ -368,25 +410,37 @@ class Runtime:
                     extra_modules=self._code_modules(qc, store) if "dashboards" in agent.tools else None,
                     on_approval=lambda req: self._approve_async(deps, req),
                 )
-                if "code" in agent.tools
+                if "code" in agent.tools and not job.reflect
                 else None
             )
             try:
                 if sandbox_cm is not None:
                     deps.sandbox = await sandbox_cm.__aenter__()
-                instructions = build_instructions(deps, context=context)
-                pa = build_agent(model, agent)
-                recorder.note("Agent started", model=model, sources=sorted(cs.connectors))
+                instructions = build_instructions(deps, context=job.context)
+                pa = build_agent(job.model, agent, reflect=job.reflect)
+                if resume is None:
+                    recorder.note(
+                        "Reflecting on recent work" if job.reflect else "Agent started",
+                        model=job.model,
+                        sources=sorted(cs.connectors),
+                    )
+                else:
+                    recorder.note("Resumed after the approval decision", model=job.model)
                 result = await pa.run(
-                    prompt,
+                    None if resume else job.prompt,
                     deps=deps,
                     instructions=instructions,
+                    message_history=ModelMessagesTypeAdapter.validate_python(resume.history)
+                    if resume
+                    else None,
+                    deferred_tool_results=resume.results if resume else None,
                     usage_limits=UsageLimits(
                         request_limit=agent.limits.requests, tool_calls_limit=agent.limits.tool_calls
                     ),
                     timeout=agent.limits.minutes * 60,
                 )
-                panels = await resolve_panels(qc, result.output.document)
+                paused = isinstance(result.output, DeferredToolRequests)
+                panels = [] if paused else await resolve_panels(qc, result.output.document)
                 misses = cs.replay_misses()
                 if misses:
                     recorder.note(f"{len(misses)} call(s) were not in the snapshot", calls=misses[:20])
@@ -403,11 +457,146 @@ class Runtime:
                 "source_calls": len(cs.calls),
             }
             calls, catalog = cs.calls, cs.catalog()
+        if resume is not None:
+            calls = resume.calls + calls
+            usage = {k: (usage.get(k) or 0) + (resume.usage.get(k) or 0) for k in USAGE_KEYS}
+        if paused:
+            self._pause_run(job.run_id, deps, result.output, result.all_messages(), calls, usage)
+            return
         self._finish_run(
-            run_id, agent, result.output, panels, usage, calls if snapshot is None else [], catalog, today
+            job.run_id,
+            agent,
+            result.output,
+            panels,
+            usage,
+            calls if job.snapshot is None else [],
+            catalog,
+            job.today,
+            reflect=job.reflect,
         )
-        if not dry_run:
-            self._chain(project, store, agent, run_id)
+        if not job.dry_run and not job.reflect:
+            self._chain(job.project, store, agent, job.run_id)
+
+    # ------------------------------------------------------------------ approvals: pause & resume
+
+    def _pause_run(
+        self,
+        run_id: int,
+        deps: AgentDeps,
+        requests: DeferredToolRequests,
+        messages: list[Any],
+        calls: list[dict[str, Any]],
+        usage: dict[str, Any],
+    ) -> None:
+        """Persist everything needed to continue, and one approval request per paused tool call."""
+        if requests.calls:  # we define no external tools; this would be a programming error
+            raise RuntimeError(f"Unexpected external tool calls: {[c.tool_name for c in requests.calls]}")
+        ids: list[int] = []
+        with self.db.session() as s:
+            for part in requests.approvals:
+                args = requests.validated_args.get(part.tool_call_id) or part.args_as_dict()
+                meta = requests.metadata.get(part.tool_call_id, {})
+                a = ActionRequest(
+                    project_id=deps.project.id,
+                    run_id=run_id,
+                    agent=deps.agent.slug,
+                    source=str(args.get("source", meta.get("source", ""))),
+                    tool=str(args.get("tool", meta.get("tool", part.tool_name))),
+                    args=to_jsonable_python(args.get("args") or {}, fallback=str),
+                    reason=str(args.get("reason") or meta.get("reason") or ""),
+                    tool_call_id=part.tool_call_id,
+                )
+                s.add(a)
+                s.flush()
+                ids.append(a.id)
+            run = s.get(Run, run_id)
+            assert run is not None
+            run.status = "waiting"
+            run.usage = usage
+            run.state = {
+                "history": to_jsonable_python(messages, fallback=str),
+                "calls": to_jsonable_python(calls, fallback=str),
+                "usage": usage,
+            }
+        deps.recorder.note(
+            f"Waiting for a human to approve {len(ids)} tool call(s)",
+            action_ids=ids,
+            calls=[f"{p.tool_name}#{p.tool_call_id}" for p in requests.approvals],
+        )
+
+    def action_done(self, deps: AgentDeps, tool_call_id: str, result: dict[str, Any]) -> None:
+        """An approved call ran inside the resumed run: keep its result on the request."""
+        with self.db.session() as s:
+            a = s.scalars(
+                select(ActionRequest).where(
+                    ActionRequest.run_id == deps.run_id, ActionRequest.tool_call_id == tool_call_id
+                )
+            ).first()
+            if a is not None:
+                a.result = to_jsonable_python(result, fallback=str)
+                if "error" in result:
+                    a.status = "failed"
+
+    async def decide_action(self, action_id: int, *, approve: bool, note: str = "") -> None:
+        """A human approved or rejected a request. A paused run resumes once all its requests are decided."""
+        with self.db.session() as s:
+            a = s.get(ActionRequest, action_id)
+            if a is None:
+                raise LookupError(f"Action request {action_id} not found")
+            if a.status != "pending":
+                raise ValueError(f"Already {a.status}")
+            a.note = note.strip()
+            paused_run = a.run_id if a.tool_call_id else None
+            if paused_run is not None or not approve:
+                a.status, a.resolved_at = ("approved" if approve else "rejected"), utcnow()
+            remaining = (
+                s.scalars(
+                    select(ActionRequest.id).where(
+                        ActionRequest.run_id == paused_run, ActionRequest.status == "pending"
+                    )
+                ).first()
+                if paused_run is not None
+                else None
+            )
+        if paused_run is None:
+            if approve:  # from a conversation: nothing waits for it, so run it now
+                await self.execute_action(action_id)
+            return
+        if remaining is None:
+            self.spawn(self.resume_run(paused_run))
+
+    async def resume_run(self, run_id: int) -> None:
+        with self.db.session() as s:
+            run = s.get(Run, run_id)
+            if run is None or run.status != "waiting" or not run.state:
+                return
+            approvals: dict[str, Any] = {}
+            for a in s.scalars(
+                select(ActionRequest).where(
+                    ActionRequest.run_id == run_id, ActionRequest.tool_call_id.is_not(None)
+                )
+            ):
+                assert a.tool_call_id is not None
+                if a.status == "pending":
+                    return
+                if a.status == "approved":
+                    approvals[a.tool_call_id] = True
+                else:
+                    said = f" They said: {a.note}" if a.note else ""
+                    approvals[a.tool_call_id] = ToolDenied(
+                        f"A human rejected this call; it was not executed.{said}"
+                    )
+            state = dict(run.state)
+            run.status = "queued"
+        # requests decided in an earlier pause are already answered in the history
+        pending_ids = _pending_call_ids(state["history"])
+        resume = Resume(
+            history=state["history"],
+            results=DeferredToolResults(approvals={k: v for k, v in approvals.items() if k in pending_ids}),
+            calls=state.get("calls") or [],
+            usage=state.get("usage") or {},
+        )
+        await self.execute_run(run_id, resume=resume)
 
     def _code_modules(self, qc: QueryContext, store: Store) -> dict[str, dict[str, Any]]:
         async def run(slug: str, variables: dict[str, Any] | None = None) -> list[dict[str, Any]]:
@@ -462,6 +651,8 @@ class Runtime:
         calls: list[dict[str, Any]],
         catalog: dict[str, Any],
         today: date,
+        *,
+        reflect: bool = False,
     ) -> None:
         with self.db.session() as s:
             run = s.get(Run, run_id)
@@ -470,7 +661,8 @@ class Runtime:
             run.data = to_jsonable_python(getattr(output, "data", None), fallback=str)
             run.panels = to_jsonable_python(panels, fallback=str)
             run.usage = usage
-            if agent.output.findings:
+            run.state = None
+            if agent.output.findings and not reflect:
                 self._record_findings(s, run, list(getattr(output, "findings", [])))
             if calls:
                 s.add(
@@ -493,7 +685,7 @@ class Runtime:
                     Run.project_id == run.project_id,
                     Run.agent == run.agent,
                     Run.status == "succeeded",
-                    Run.trigger != "eval",
+                    Run.trigger.not_in(NOT_TASK_RUNS),
                     Run.id != run.id,
                 )
                 .order_by(Run.created_at.desc())
@@ -542,6 +734,135 @@ class Runtime:
                         first_seen_at=prev.first_seen_at,
                     )
                 )
+
+    # ------------------------------------------------------------------ reflection ("dreaming")
+
+    def start_reflection(self, project_id: int, agent_slug: str) -> int:
+        """Let an agent review its recent work and improve its approach and memory."""
+        return self.start_run(project_id, agent_slug, trigger="reflect")
+
+    def reflection_digest(self, s: Session, store: Store, agent: AgentDef, run: Run) -> str:
+        """Everything that happened to an agent since its last reflection, compact enough to read in one go."""
+        last = s.scalars(
+            select(Run)
+            .where(
+                Run.project_id == run.project_id,
+                Run.agent == agent.slug,
+                Run.trigger == "reflect",
+                Run.status == "succeeded",
+                Run.id != run.id,
+            )
+            .order_by(Run.created_at.desc())
+            .limit(1)
+        ).first()
+        since = last.created_at if last else utcnow() - timedelta(days=agent.learning.lookback_days)
+        out = [
+            f"# What happened since {'your last reflection' if last else 'the start'} ({since:%Y-%m-%d %H:%M} UTC)"
+        ]
+
+        runs = s.scalars(
+            select(Run)
+            .where(
+                Run.project_id == run.project_id,
+                Run.agent == agent.slug,
+                Run.trigger.not_in(NOT_TASK_RUNS),
+                Run.created_at >= since,
+            )
+            .order_by(Run.created_at)
+            .limit(30)
+        ).all()
+        out.append(f"\n## Your runs ({len(runs)})")
+        if not runs:
+            out.append("No runs.")
+        for r in runs:
+            head = (r.document or "").strip().splitlines()[0][:200] if r.document else ""
+            out.append(f"\n### Run {r.id} ({r.created_at:%Y-%m-%d %H:%M}, trigger {r.trigger}, {r.status})")
+            if r.input:
+                out.append(f"Input: {r.input[:300]}")
+            if r.error:
+                out.append(f"Error: {r.error[:300]}")
+            if head:
+                out.append(f"Output began: {head}")
+            events = s.scalars(select(RunEvent).where(RunEvent.run_id == r.id)).all()
+            tools = [e for e in events if e.type in ("tool", "code", "dashboard")]
+            failed = [e for e in events if not e.ok]
+            if tools:
+                out.append(f"Steps: {len(tools)} tool/code steps, {len(failed)} failed")
+            for e in failed[:4]:
+                out.append(f"- failed step: {e.title}: {str(e.data.get('error', ''))[:200]}")
+            for f in s.scalars(select(Finding).where(Finding.run_id == r.id).order_by(Finding.position)):
+                fb = ""
+                if f.feedback:
+                    fb = f" — team rated it {f.feedback}" + (
+                        f": {f.feedback_note}" if f.feedback_note else ""
+                    )
+                out.append(f"- finding `{f.key}` [{f.state}] {f.title} {f.labels}{fb}")
+            for c in s.scalars(select(Comment).where(Comment.run_id == r.id).order_by(Comment.created_at)):
+                quote = f' on "{c.quote[:160]}"' if c.quote else ""
+                out.append(f"- {c.kind} from the team{quote}: {c.body[:500]}")
+            for a in s.scalars(select(ActionRequest).where(ActionRequest.run_id == r.id)):
+                said = f" ({a.note})" if a.note else ""
+                out.append(f"- asked to call {a.source}.{a.tool}: {a.status}{said}")
+
+        convs = s.scalars(
+            select(Conversation)
+            .where(
+                Conversation.project_id == run.project_id,
+                Conversation.agent == agent.slug,
+                Conversation.created_at >= since,
+            )
+            .order_by(Conversation.created_at)
+            .limit(15)
+        ).all()
+        if convs:
+            out.append("\n## Conversations with the team")
+            for c in convs:
+                asks = [m.content[:300] for m in c.messages if m.role == "user"][:3]
+                out.append(f"- {c.title[:120]}: " + " / ".join(asks))
+
+        props = s.scalars(
+            select(Proposal)
+            .where(
+                Proposal.project_id == run.project_id,
+                Proposal.agent == agent.slug,
+                Proposal.created_at >= since,
+            )
+            .order_by(Proposal.created_at)
+            .limit(30)
+        ).all()
+        if props:
+            out.append("\n## Changes you proposed (rejected ones: don't propose again without new evidence)")
+            for p in props:
+                res = f" ({p.resolution})" if p.resolution else ""
+                out.append(f"- {p.mode} {p.path}: {p.status}{res} — {p.reason[:200]}")
+
+        cases, _ = store.eval_cases(agent.slug)
+        if cases:
+            paths = {c.path for c in cases}
+            ev = s.scalars(
+                select(EvalRun)
+                .where(EvalRun.project_id == run.project_id, EvalRun.status == "done")
+                .order_by(EvalRun.created_at.desc())
+                .limit(10)
+            ).all()
+            latest = next((e for e in ev if paths & set(e.cases)), None)
+            out.append(f"\n## Your test cases ({len(cases)})")
+            if latest is None:
+                out.append("Not run recently.")
+            else:
+                for res in latest.results:
+                    if res["case"] in paths and res.get("variant") == "current":
+                        failed_checks = [
+                            c["expectation"] for c in res.get("checks", []) if c.get("passed") is False
+                        ]
+                        verdict = {True: "pass", False: "FAIL", None: "not graded"}[res.get("passed")]
+                        out.append(f"- {res['case']}: {verdict} {failed_checks or ''}".rstrip())
+        rules = store.active_rules(agent.slug, self.today())
+        own = [r for r in rules if r.applies_to != "all"]
+        if own:
+            out.append("\n## Rules that apply only to you (candidates to fold into your approach)")
+            out += [f"- {r.path}: {r.body.strip()[:300]}" for r in own]
+        return "\n".join(out)
 
     # ------------------------------------------------------------------ chaining
 
@@ -600,9 +921,14 @@ class Runtime:
                 with self.db.session() as s:
                     r = s.get(Run, child)
                     assert r is not None
-                    if r.status in ("succeeded", "failed"):
+                    if r.status in ("succeeded", "failed", "waiting"):
                         status, doc, err = r.status, r.document, r.error
                         break
+        if status == "waiting":
+            return (
+                f"Agent {slug} (run {child}) is waiting for a human to approve a tool call; it will finish "
+                "later. Don't wait for it."
+            )
         if status == "failed":
             return f"Agent {slug} failed: {err}"
         return f"Agent {slug} (run {child}) answered:\n\n{doc}"
@@ -635,6 +961,12 @@ class Runtime:
         )
 
     async def _approve_async(self, deps: AgentDeps, req: ApprovalRequired) -> str:
+        if deps.can_pause:
+            raise RuntimeError(
+                f"{req.source}.{req.tool} needs human approval, which can't happen inside code. Call it with "
+                f"call_tool(source={req.source!r}, tool={req.tool!r}, args=..., reason=...): the run pauses "
+                "until a human decides, then you get the result."
+            )
         return self.request_approval(deps, req, "requested from code")
 
     async def execute_action(self, action_id: int) -> None:
@@ -667,12 +999,13 @@ class Runtime:
             store = self.store(project)
             kind = kind_of(p.path)
             autonomy = "suggest"
-            if p.agent:
+            if p.agent and p.mode != "delete":  # removing a file is always a human decision
                 try:
                     agent = store.agent(p.agent)
-                    own_file = kind != "agent" or p.path == f"agents/{p.agent}.md"
-                    if own_file:
+                    if kind != "agent":
                         autonomy = getattr(agent.policy, POLICY_FIELD[kind])
+                    elif p.path == agent.path:
+                        autonomy = _own_file_autonomy(agent, parse_agent(p.path, p.content))
                 except (KeyError, DefinitionError):
                     pass
             if autonomy == "auto":
@@ -900,3 +1233,34 @@ class Runtime:
             s.add(c)
             s.flush()
             return c.id
+
+
+def _own_file_autonomy(current: AgentDef, proposed: AgentDef) -> str:
+    """Policy for an agent changing its own file: the goal is human-owned, the approach can be learned."""
+    changed = agent_sections_changed(current, proposed)
+    if not changed or "goal" in changed:
+        return "suggest"
+    levels = []
+    if "approach" in changed:
+        levels.append(current.policy.approach)
+    if "other" in changed:
+        levels.append(current.policy.instructions)
+        if proposed.policy != current.policy:  # an agent never widens its own permissions
+            return "suggest"
+    return min(levels, key=AUTONOMY_ORDER.index)
+
+
+def _pending_call_ids(history: list[Any]) -> set[str]:
+    """Tool calls in a serialized message history that have no result yet."""
+    calls: set[str] = set()
+    answered: set[str] = set()
+    for msg in history:
+        for part in msg.get("parts", []):
+            call_id = part.get("tool_call_id")
+            if not call_id:
+                continue
+            if part.get("part_kind") == "tool-call":
+                calls.add(call_id)
+            elif part.get("part_kind") in ("tool-return", "retry-prompt"):
+                answered.add(call_id)
+    return calls - answered

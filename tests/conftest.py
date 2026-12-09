@@ -59,8 +59,10 @@ def wait_for(client: TestClient, url: str, done: Any, timeout: float = 60) -> di
         time.sleep(0.1)
 
 
-def wait_run(client: TestClient, run_id: int) -> dict[str, Any]:
-    return wait_for(client, f"/api/runs/{run_id}", lambda d: d["status"] in ("succeeded", "failed"))
+def wait_run(client: TestClient, run_id: int, *, waiting: bool = False) -> dict[str, Any]:
+    """Wait until the run finished (or, with ``waiting``, until it paused for approval)."""
+    done = ("succeeded", "failed", "waiting") if waiting else ("succeeded", "failed")
+    return wait_for(client, f"/api/runs/{run_id}", lambda d: d["status"] in done)
 
 
 @pytest.fixture

@@ -44,7 +44,10 @@ must parse, a dashboard's panels must be valid, a rule needs a body, …) and re
 `Revision` (before / after, author, reason, proposal). Agents never write directly; they
 `propose_change`, the proposal is applied to a copy and validated before it is queued, and
 `Runtime.on_proposal` applies the proposing agent's policy for that kind of file. An agent can
-only auto-apply changes to its *own* definition file, never to another agent's.
+only auto-apply changes to its *own* definition file, never to another agent's, and there the
+policy is per section (`agent_sections_changed`): a change to `## Approach` follows
+`policy.approach`, other parts follow `policy.instructions`, and a change to `## Goal`, a widened
+policy or a file removal always waits for a human.
 
 `Store.with_overrides` gives a read-only view of the workspace with some files replaced. Evals
 use it to run "the proposed version" without touching disk.
@@ -57,7 +60,7 @@ use it to run "the proposed version" without touching disk.
    replayed eval, wraps them in `ReplayConnector`s), a `QueryContext` and a `CodeSandbox`
    (sources and `dashboards` as importable modules).
 3. `build_instructions` assembles: the mechanics (what the tools do — code, not behavior), the
-   date, the project, active rules, the agent's instructions, its skills, an index of other
+   date, the project, active rules, the agent's goal, approach and notes, its skills, an index of other
    playbooks, the source catalogue and code-mode API, the dashboards, facts, and the run
    context (input, previous findings with feedback, recent comments).
 4. The pydantic-ai agent runs with an output model derived from the agent's `output` spec: a
@@ -65,10 +68,31 @@ use it to run "the proposed version" without touching disk.
    output validator checks the panels and the schema and sends problems back to the model.
 5. Each tool call, code execution, knowledge lookup, dashboard run and hand-over is recorded as
    a `RunEvent` as it happens (the UI polls them).
-6. `_finish_run` resolves the document's panels (runs their queries, stores the frames on the
+6. If a source tool set to *ask* is called, `call_tool` raises pydantic-ai's `ApprovalRequired`
+   and the run ends early with `DeferredToolRequests`. `_pause_run` saves the message history,
+   the source calls so far and usage on the run (`status="waiting"`, `Run.state`) and creates one
+   `ActionRequest` per paused call (with its `tool_call_id`). When the last one is decided,
+   `resume_run` continues the same pydantic-ai run from the history with `DeferredToolResults`
+   (approved → the tool runs with `tool_call_approved`; rejected → `ToolDenied` carrying the
+   human's note). Waiting runs survive restarts; decided-but-not-resumed ones resume on start.
+   Code mode can't pause mid-snippet, so a tool set to *ask* raises inside the sandbox telling the
+   model to use `call_tool`. Conversations and evals don't pause: a conversation queues the
+   request (executed on approval), an eval simulates it.
+7. `_finish_run` resolves the document's panels (runs their queries, stores the frames on the
    run), records findings against the previous run of the same agent (new / ongoing /
    resolved), stores a `Snapshot` of the source calls, and `_chain` starts agents whose
    `agent` trigger matches (depth-limited).
+
+## Reflection
+
+A run with `trigger="reflect"` (button, API, or the agent's `learning.reflect` cron) uses the
+same agent definition with a different job: `reflection_digest` collects everything since the
+agent's last successful reflection (or `learning.lookback_days`) — runs with failed steps,
+findings with ratings, comments, approval decisions, conversations, its proposals and how they
+were resolved, the latest test results for its cases, and rules that apply only to it — and the
+agent gets the `REFLECT` instructions plus knowledge and history tools (`update_approach`,
+`propose_change` including `mode="delete"`, `read_run`, …) but no sources. Its output is a
+document only; it doesn't record findings, chain, or count as the agent's latest output.
 
 ## Queries, frames, panels
 
@@ -86,7 +110,8 @@ variable's type). Visualizations are rendered client-side from frames
 a Monty worker subprocess; a host call suspends the sandbox, the runtime performs the real call
 (through the same `ConnectorSet`, so policies apply and calls are recorded), and resumes. One
 snippet runs at a time per session, so parallel tool calls from the model queue up. A tool set
-to *ask* raises inside the sandbox after creating an approval request, and the model is told so.
+to *ask* raises inside the sandbox (in a run: "use `call_tool` so the run can pause"; in a
+conversation: after queueing an approval request).
 
 ## Evals
 
@@ -104,7 +129,7 @@ and with the change overlaid — and the summary lists regressions and improveme
 comment (question) ──────────► conversation with the agent ──► answer
 comment (correction) ────────► conversation ──► propose_change (rule / fact / playbook) ─┐
 finding: not useful + reason ─► correction comment ───────────────────────────────────────┤
-agent run / reflection agent ─► propose_change ────────────────────────────────────────────┤
+agent run / reflection ───────► update_approach · propose_change ─────────────────────────┤
                                                                                            ▼
                          policy: suggest → Review · auto_if_evals → test replay · auto → applied
 ```

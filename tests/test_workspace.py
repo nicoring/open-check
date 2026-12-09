@@ -12,6 +12,7 @@ from open_checker.frames import summarize, to_frames
 from open_checker.knowledge.defs import (
     AgentDef,
     DefinitionError,
+    agent_sections_changed,
     kind_of,
     parse_agent,
     parse_eval,
@@ -76,6 +77,35 @@ def test_agent_definition_round_trip() -> None:
         AgentDef.model_validate({"name": "x", "triggers": [{"type": "schedule"}]})
 
 
+def test_goal_and_approach_sections() -> None:
+    text = (
+        "---\nname: CSM\n---\n\nIntro line.\n\n## Goal\n\nNo surprise churn.\n\n"
+        "## Approach\n\n1. Check renewals.\n2. Check usage.\n\n### Detail\nkept in the approach\n\n"
+        "## Tone\n\nBe brief."
+    )
+    a = parse_agent("agents/csm.md", text)
+    assert a.goal == "No surprise churn."
+    assert a.approach == "1. Check renewals.\n2. Check usage.\n\n### Detail\nkept in the approach"
+    assert a.instructions == "Intro line.\n## Tone\n\nBe brief."
+    again = parse_agent(a.path, a.to_file())
+    assert (again.goal, again.approach, again.instructions) == (a.goal, a.approach, a.instructions)
+    assert again.to_file() == a.to_file()  # stable once normalized
+
+    # notes without a heading get one, so they are not read back as part of the approach
+    b = AgentDef(name="x", goal="G", approach="1. A", instructions="Plain notes.")
+    assert "## Notes\n\nPlain notes." in b.to_file()
+    b2 = parse_agent("agents/x.md", b.to_file())
+    assert (b2.approach, b2.instructions) == ("1. A", "Plain notes.")
+    # agents without sections keep their body as instructions
+    assert parse_agent("agents/y.md", "Just do it.").instructions == "Just do it."
+    with pytest.raises(DefinitionError, match="Goal"):
+        parse_agent("agents/z.md", "---\ngoal: x\n---\n")
+
+    assert agent_sections_changed(a, a.model_copy(update={"approach": "1. New"})) == {"approach"}
+    assert agent_sections_changed(a, a.model_copy(update={"goal": "Other"})) == {"goal"}
+    assert agent_sections_changed(a, a.model_copy(update={"model": "x"})) == {"other"}
+
+
 def test_rules_and_eval_cases() -> None:
     rule = parse_rule("rules/x.md", "---\napplies_to: [a]\nexpires: 2027-01-01\n---\nDon't flag X.")
     assert rule.active("a", date(2026, 12, 31)) and not rule.active("b", date(2026, 12, 31))
@@ -131,6 +161,14 @@ def test_store_revisions_proposals_and_overlays(tmp_path: Path) -> None:
         store.revert(s, revs[-1])
         assert store.read("customers/a.md") == "# A\n"
         assert store.search("renews") == []
+
+        # deleting is a proposal too, and the revision keeps the content for undo
+        store.write(s, "rules/r.md", "Be brief.", author="user")
+        gone = store.propose(s, path="rules/r.md", content="", mode="delete", source="run")
+        with pytest.raises(InvalidPath):
+            store.propose(s, path="rules/missing.md", content="", mode="delete", source="run")
+        rev = store.accept(s, gone)
+        assert store.read("rules/r.md") is None and rev.previous == "Be brief.\n" and rev.content is None
 
 
 def test_interpolation_keeps_types() -> None:

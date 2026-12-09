@@ -16,10 +16,19 @@ def _demo(client: TestClient) -> int:
     return pid
 
 
-def _run(client: TestClient, pid: int, agent: str, input: str = "") -> dict[str, Any]:
+def _run(
+    client: TestClient, pid: int, agent: str, input: str = "", *, decide: str = "approve", note: str = ""
+) -> dict[str, Any]:
+    """Run an agent to the end; when it pauses for approval, ``decide`` every request (approve / reject)."""
     r = client.post(f"/api/projects/{pid}/agents/{agent}/runs", json={"input": input})
     assert r.status_code == 202, r.text
-    run = wait_run(client, r.json()["id"])
+    run = wait_run(client, r.json()["id"], waiting=True)
+    while run["status"] == "waiting":
+        for a in run["actions"]:
+            if a["status"] == "pending":
+                d = client.post(f"/api/actions/{a['id']}/{decide}", json={"note": note})
+                assert d.status_code == 200, d.text
+        run = wait_run(client, run["id"], waiting=True)
     assert run["status"] == "succeeded", run["error"]
     return run
 
@@ -28,7 +37,7 @@ def _idle(client: TestClient, pid: int) -> None:
     wait_for(
         client,
         f"/api/projects/{pid}/runs",
-        lambda runs: all(r["status"] in ("succeeded", "failed") for r in runs),
+        lambda runs: all(r["status"] in ("succeeded", "failed", "waiting") for r in runs),
     )
 
 
@@ -41,7 +50,10 @@ def test_learning_loop_and_building_blocks(client: TestClient) -> None:
     agents = client.get(f"/api/projects/{pid}/agents").json()
     assert agents["invalid"] == {}
     slugs = {a["slug"] for a in agents["agents"]}
-    assert {"analyst", "daily-customer-health", "reliability", "explore", "triage", "reflection"} <= slugs
+    assert {"analyst", "customer-success", "reliability", "explore", "triage"} <= slugs
+    csm = next(a for a in agents["agents"] if a["slug"] == "customer-success")
+    assert "Renewals at risk" in csm["goal"] and csm["approach"].startswith("1. ")
+    assert csm["policy"]["approach"] == "auto_if_evals" and csm["learning"]["reflect"] == "0 5 * * 1"
 
     # 1. explore: knowledge arrives as proposals for review
     explore = _run(client, pid, "explore")
@@ -54,8 +66,21 @@ def test_learning_loop_and_building_blocks(client: TestClient) -> None:
         assert client.post(f"/api/proposals/{p['id']}/accept", json={}).status_code == 200
     assert client.get(f"/api/projects/{pid}/files/customers/copperleaf.md").json()["kind"] == "fact"
 
-    # 2. a recurring check: document with live panels, findings, recorded snapshot
-    check = _run(client, pid, "daily-customer-health")
+    # 2. a recurring check: it pauses to ask before writing to the CRM, then finishes with the result
+    r = client.post(f"/api/projects/{pid}/agents/customer-success/runs", json={})
+    paused = wait_run(client, r.json()["id"], waiting=True)
+    assert paused["status"] == "waiting", paused["error"]
+    (action,) = paused["actions"]
+    assert (action["source"], action["tool"], action["status"]) == ("crm", "log_task", "pending")
+    assert action["tool_call_id"] and action["args"]["account_id"] == "copperleaf"
+    assert client.post(f"/api/actions/{action['id']}/approve", json={"note": "go"}).status_code == 200
+    check = wait_run(client, paused["id"])
+    assert check["status"] == "succeeded", check["error"]
+    assert "Created CRM follow-up task T-" in check["document"]
+    (done,) = check["actions"]
+    assert done["status"] == "approved" and done["result"]["value"]["status"] == "created"
+    assert any(e["title"] == "Resumed after the approval decision" for e in check["events"])
+    assert check["usage"]["requests"] >= 3
     keys = {f["key"].split(":")[0] for f in check["findings"]}
     assert {"copperleaf", "dunmore", "everfield", "granite"} <= keys
     assert "brightline" not in keys
@@ -90,11 +115,38 @@ def test_learning_loop_and_building_blocks(client: TestClient) -> None:
     assert rule["kind"] == "rule" and everfield["key"] in rule["content"]
     assert client.post(f"/api/proposals/{rule['id']}/accept", json={}).status_code == 200
 
-    check2 = _run(client, pid, "daily-customer-health")
+    check2 = _run(client, pid, "customer-success", decide="reject", note="Jonas called them yesterday")
     states = {f["key"]: f["state"] for f in check2["findings"]}
     assert states[everfield["key"]] == "resolved"
     assert states[copperleaf["key"]] == "ongoing"
     assert "known/expected" in check2["document"] or "expected" in check2["document"]
+    assert "No CRM follow-up task was created" in check2["document"]
+    assert "Jonas called them yesterday" in check2["document"]
+    _idle(client, pid)
+
+    # 6. reflection ("dreaming"): the feedback becomes part of the agent's approach, gated by its tests
+    r = client.post(f"/api/projects/{pid}/agents/customer-success/reflect")
+    assert r.status_code == 202, r.text
+    reflection = wait_run(client, r.json()["id"])
+    assert reflection["status"] == "succeeded", reflection["error"]
+    assert reflection["trigger"] == "reflect" and reflection["findings"] == []
+    (approach_change,) = reflection["proposals"]
+    assert approach_change["path"] == "agents/customer-success.md"
+    learned = wait_for(
+        client,
+        f"/api/projects/{pid}/agents/customer-success/learning",
+        lambda d: bool(d["approach_history"]) and d["approach_history"][0]["author"] != "system",
+    )
+    change = learned["approach_history"][0]
+    assert change["author"] == "agent:customer-success" and "everfield" in change["after"].lower()
+    assert "everfield" not in change["before"].lower()
+    proposal = client.get(f"/api/projects/{pid}/proposals?status=all").json()
+    resolved = next(p for p in proposal if p["id"] == approach_change["id"])
+    assert resolved["resolution"] == "auto-applied (evals passed)", resolved
+    agent = client.get(f"/api/projects/{pid}/agents/customer-success").json()
+    assert "Renewals at risk" in agent["goal"]  # the goal is untouched
+    assert agent["last_reflection"]["id"] == reflection["id"]
+    assert agent["last_run"]["trigger"] != "reflect"
     _idle(client, pid)
 
     # 5. the home view aggregates agents and open findings
@@ -147,11 +199,11 @@ def test_dashboards_and_queries(client: TestClient) -> None:
 
 def test_evals_snapshots_and_proposal_evaluation(client: TestClient) -> None:
     pid = _demo(client)
-    check = _run(client, pid, "daily-customer-health")
+    check = _run(client, pid, "customer-success")
     _idle(client, pid)
 
     # all demo cases against the live (deterministic) sources
-    ev = client.post(f"/api/projects/{pid}/evals/run", json={"agent": "daily-customer-health"}).json()
+    ev = client.post(f"/api/projects/{pid}/evals/run", json={"agent": "customer-success"}).json()
     ev = wait_for(client, f"/api/eval-runs/{ev['id']}", lambda e: e["status"] in ("done", "failed"))
     assert ev["status"] == "done", ev["error"]
     by_case = {r["case"].rsplit("/", 1)[-1]: r for r in ev["results"]}
@@ -193,7 +245,7 @@ def test_evals_snapshots_and_proposal_evaluation(client: TestClient) -> None:
     assert ev3["status"] == "done", ev3["error"]
     variants = {(r["case"].rsplit("/", 1)[-1], r["variant"]) for r in ev3["results"]}
     assert ("finds-planted-situations.yaml", "proposed") in variants
-    assert ev3["summary"]["regressions"] == ["evals/daily-customer-health/finds-planted-situations.yaml"]
+    assert ev3["summary"]["regressions"] == ["evals/customer-success/finds-planted-situations.yaml"]
     shown = client.get(f"/api/projects/{pid}/proposals").json()
     assert next(p for p in shown if p["id"] == prop["id"])["eval"]["id"] == ev3["id"]
 
@@ -255,4 +307,4 @@ def test_new_project_starts_with_editable_defaults(client: TestClient) -> None:
     assert files["playbooks/briefing-style.md"]["kind"] == "playbook"
     assert all(f["error"] is None for f in files.values())
     presets = {x["key"] for x in client.get("/api/presets").json()}
-    assert {"blank", "check", "explore", "analyst", "triage", "reflection"} <= presets
+    assert {"blank", "csm", "check", "explore", "analyst", "triage"} <= presets

@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import date
+from datetime import date, timedelta
 from typing import Any
 
 from pydantic_ai.messages import (
@@ -875,18 +875,160 @@ def _triage(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     )
 
 
-def _reflection(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-    returns = _tool_returns(messages)
-    if not returns and any(t.name == "recent_feedback" for t in info.function_tools):
-        return ModelResponse(parts=[ToolCallPart("recent_feedback", {"limit": 30})], model_name="demo")
-    feedback = str(returns[-1].content) if returns else "No feedback available."
-    return _final(
-        info,
-        "# Reflection\n\n## What I looked at\n\n"
-        + feedback
-        + "\n\n## Proposals\n\nThe offline demo model doesn't consolidate feedback into proposals. With a real "
-        "model, this agent proposes rules, playbook and instruction changes based on patterns like the above.\n",
+# --------------------------------------------------------------------------- customer success
+
+
+def _code_data(messages: list[ModelMessage]) -> dict[str, Any] | None:
+    """The latest analysis-code result anywhere in the conversation (it survives approval pauses)."""
+    for m in reversed(messages):
+        if isinstance(m, ModelRequest):
+            for p in m.parts:
+                if isinstance(p, ToolReturnPart) and p.tool_name == "run_code":
+                    data = _parse_code_result(p.content)
+                    if data is not None:
+                        return data
+    return None
+
+
+def _task_for(report: Report, data: dict[str, Any], today: date) -> dict[str, Any] | None:
+    top = next(
+        (i for i in report.insights if i.severity == Severity.critical and i.key.endswith(":churn-risk")),
+        None,
     )
+    if top is None:
+        return None
+    aid = top.key.split(":", 1)[0]
+    acc = next((a for a in data["accounts"] if a["id"] == aid), None)
+    if acc is None:
+        return None
+    return {
+        "account_id": aid,
+        "owner": acc["csm"],
+        "title": f"Call {acc['name']} before the renewal: {top.title}"[:140],
+        "due": (today + timedelta(days=2)).isoformat(),
+    }
+
+
+def _csm(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    """Like the check, then asks to create a CRM task for the top renewal risk (a call that needs approval)."""
+    returns = _tool_returns(messages)
+    data = _code_data(messages) if returns else None
+    if data is None:
+        return _check(messages, info)
+    today = _today(info)
+    report = _analyse(data, today, _dismissed_keys(info.instructions or ""))
+    answered = [r for r in returns if r.tool_name == "call_tool"]
+    if answered:
+        outcome = str(answered[-1].content)
+        m = re.search(r'"task_id": "([^"]+)"', outcome)
+        if m:
+            report.tldr.append(f"Created CRM follow-up task {m.group(1)} for the renewal risk.")
+        else:
+            report.tldr.append(f"No CRM follow-up task was created: {outcome[:200]}")
+        return _final(info, report)
+    can_write = "log_task" in (info.instructions or "") and any(
+        t.name == "call_tool" for t in info.function_tools
+    )
+    task = _task_for(report, data, today) if can_write else None
+    if task is None:
+        return _final(info, report)
+    return ModelResponse(
+        parts=[
+            TextPart("The top renewal risk needs an owner today: asking to create a CRM task."),
+            ToolCallPart(
+                "call_tool",
+                {
+                    "source": "crm",
+                    "tool": "log_task",
+                    "args": task,
+                    "reason": f"Critical renewal risk: make sure {task['owner']} follows up by {task['due']}.",
+                },
+            ),
+        ],
+        model_name="demo",
+    )
+
+
+# --------------------------------------------------------------------------- reflection
+
+_FEEDBACK_RE = re.compile(r"^- finding `([^`]+)` \[[a-z]+\] (.*?) \[.*?\] — team rated it not_useful: (.+)$")
+_CORRECTION_RE = re.compile(r"^- correction from the team(?: on \"(.*?)\")?: (.+)$")
+_OWN_RULE_RE = re.compile(r"^- (rules/[^:]+\.md): (.+)$")
+
+
+def _section(text: str, heading_prefix: str) -> str:
+    m = re.search(rf"^## {re.escape(heading_prefix)}.*?\n(.*?)(?=^## |^# |\Z)", text, re.S | re.M)
+    return m.group(1).strip() if m else ""
+
+
+def _reflect(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    """Turns repeated feedback, corrections and agent-specific rules into a better approach."""
+    text = info.instructions or ""
+    returns = _tool_returns(messages)
+    if returns:
+        done = "\n".join(f"- {r.content}" for r in returns)
+        return _final(
+            info,
+            "# Reflection\n\n## What I changed or proposed\n\n" + done + "\n\n"
+            "## Left alone\n\nEverything else in my approach still matches the feedback. My goal is the "
+            "team's: I didn't touch it.\n",
+        )
+    lessons: list[str] = []
+    notes: list[str] = []
+    for line in text.splitlines():
+        if m := _FEEDBACK_RE.match(line.strip()):
+            notes.append(m.group(3).strip())
+            lessons.append(f"Before reporting `{m.group(1)}` again, take into account: {m.group(3).strip()}")
+    for line in text.splitlines():
+        m = _CORRECTION_RE.match(line.strip())
+        if m and not any(m.group(2).strip() in n for n in notes):  # a rating's note is also a correction
+            lessons.append(m.group(2).strip())
+    own_rules = [
+        (m.group(1), m.group(2).strip())
+        for line in _section(text, "Rules that apply only to you").splitlines()
+        if (m := _OWN_RULE_RE.match(line.strip()))
+    ]
+    lessons += [body for _, body in own_rules]
+    runs = len(re.findall(r"^### Run \d+", text, re.M))
+    if not lessons:
+        return _final(
+            info,
+            f"# Reflection\n\nI reviewed {runs} run(s) since my last reflection. No feedback, corrections or "
+            "agent-specific rules point to a better approach, so I changed nothing.\n",
+        )
+    approach = _section(text, "Your approach")
+    steps: list[str] = []
+    for ln in approach.splitlines():
+        if re.match(r"^\d+\.", ln):
+            steps.append(re.sub(r"^\d+\.\s*", "", ln).strip())
+        elif steps and ln.strip():  # a wrapped step continues on the next line
+            steps[-1] += " " + ln.strip()
+    known = {s.lower() for s in steps}
+    steps += [ls for ls in dict.fromkeys(lessons) if ls.lower() not in known]
+    new_approach = "\n".join(f"{i}. {st}" for i, st in enumerate(steps, 1))
+    parts: list[Any] = [
+        ToolCallPart(
+            "update_approach",
+            {
+                "approach": new_approach,
+                "reason": f"Reflection over {runs} run(s): fold the team's feedback and my own rules into the steps "
+                "I follow, so they hold in every run.",
+            },
+        )
+    ]
+    parts += [
+        ToolCallPart(
+            "propose_change",
+            {
+                "path": path,
+                "content": "",
+                "mode": "delete",
+                "reason": "Now a step of my approach; one place instead of two.",
+            },
+        )
+        for path, _ in own_rules
+    ]
+    return ModelResponse(parts=parts, model_name="demo")
 
 
 def _generic(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -894,11 +1036,11 @@ def _generic(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         info,
         "# Offline demo model\n\nThis agent's instructions need a real model. Set `ANTHROPIC_API_KEY` (or "
         "`OPENAI_API_KEY` / `OPEN_CHECKER_DEFAULT_MODEL`) and restart. The demo model only runs the built-in "
-        "presets (check, explore, triage, reflection, analyst) on the demo data.\n",
+        "presets (customer success, check, explore, triage, analyst) on the demo data.\n",
     )
 
 
-_RUNS = {"check": _check, "explore": _explore, "triage": _triage, "reflection": _reflection}
+_RUNS = {"check": _check, "csm": _csm, "explore": _explore, "triage": _triage, "reflect": _reflect}
 
 
 def demo_model(preset: str) -> FunctionModel:

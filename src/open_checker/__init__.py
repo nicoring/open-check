@@ -19,7 +19,7 @@ def main() -> None:
     sub.add_parser("seed-demo", help="Create the demo project")
     run = sub.add_parser("run", help="Run an agent now and print its output")
     run.add_argument("project", help="Project slug, e.g. acme-saas")
-    run.add_argument("agent", help="Agent slug, e.g. daily-customer-health")
+    run.add_argument("agent", help="Agent slug, e.g. customer-success")
     run.add_argument("--input", default="", help="Input for the run")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")

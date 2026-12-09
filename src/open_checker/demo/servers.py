@@ -6,6 +6,7 @@ so the demo exercises the real integration path.
 
 from __future__ import annotations
 
+import zlib
 from collections.abc import Callable
 from datetime import date
 from typing import Any
@@ -42,6 +43,19 @@ def build_server(source: str, today: Callable[[], date] = date.today) -> FastMCP
         def get_account(account_id: str) -> dict[str, Any]:
             """Get one account including key contacts."""
             return ds().get_account(account_id)
+
+        @srv.tool
+        def log_task(account_id: str, owner: str, title: str, due: str | None = None) -> dict[str, Any]:
+            """Create a follow-up task for an account in the CRM (assigned to ``owner``). Writes data."""
+            ds().get_account(account_id)  # unknown accounts are an error
+            return {
+                "task_id": f"T-{zlib.crc32(f'{account_id}/{title}'.encode()) % 100000:05d}",
+                "account_id": account_id,
+                "owner": owner,
+                "title": title,
+                "due": due,
+                "status": "created",
+            }
 
     elif source == "warehouse":
 

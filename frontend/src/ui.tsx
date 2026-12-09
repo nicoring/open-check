@@ -133,6 +133,7 @@ export function StateChip({ state, since }: { state: FindingState; since?: strin
 const RUN_STATUS: Record<RunStatus, string> = {
   queued: 'bg-stone-100 text-stone-600',
   running: 'bg-sky-100 text-sky-800',
+  waiting: 'bg-amber-100 text-amber-900',
   succeeded: 'bg-green-50 text-good-ink',
   failed: 'bg-red-50 text-critical-ink',
 }
@@ -141,7 +142,8 @@ export function RunStatusBadge({ status }: { status: RunStatus }) {
   return (
     <span className={cx('inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-xs font-medium', RUN_STATUS[status])}>
       {status === 'running' || status === 'queued' ? <Spinner className="size-3" /> : null}
-      {status}
+      {status === 'waiting' ? <Icon name="shield" className="size-3" /> : null}
+      {status === 'waiting' ? 'waiting for approval' : status}
     </span>
   )
 }

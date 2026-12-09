@@ -80,7 +80,7 @@ def test_http_connector_requires_base_url() -> None:
 async def test_mcp_connector_with_demo_server() -> None:
     async with MCPConnector("crm", server=build_server("crm")) as conn:
         tools = await conn.list_tools()
-        assert {t.name for t in tools} == {"list_accounts", "get_account"}
+        assert {t.name for t in tools} == {"list_accounts", "get_account", "log_task"}
         accounts = await conn.call("list_accounts", {})
         assert len(accounts) == 6
         with pytest.raises(ConnectorError):

@@ -1,4 +1,4 @@
-"""Cron triggers of agents (in-process, APScheduler, UTC).
+"""Cron triggers and reflection schedules of agents (in-process, APScheduler, UTC).
 
 Schedules come from the agents' definition files, so the scheduler re-reads a project's agents
 whenever they change through the app, and every few minutes to pick up edits made on disk.
@@ -68,14 +68,16 @@ class AgentScheduler:
                 self._remove_where(lambda job_id: job_id.startswith(f"{project_id}/"))
                 return
             agents, _ = self.runtime.store(project).agents()
-        wanted: dict[str, tuple[str, str]] = {}
+        wanted: dict[str, tuple[str, str, str]] = {}
         for a in agents:
             if a.enabled:
                 for i, t in enumerate(a.triggers):
                     if t.type == "schedule" and t.cron:
-                        wanted[f"{project_id}/{a.slug}/{i}"] = (a.slug, t.cron)
+                        wanted[f"{project_id}/{a.slug}/{i}"] = (a.slug, t.cron, "schedule")
+                if a.learning.reflect:
+                    wanted[f"{project_id}/{a.slug}/reflect"] = (a.slug, a.learning.reflect, "reflect")
         self._remove_where(lambda job_id: job_id.startswith(f"{project_id}/") and job_id not in wanted)
-        for job_id, (slug, cron) in wanted.items():
+        for job_id, (slug, cron, trigger) in wanted.items():
             if self._schedules.get(job_id) == cron and self._sched.get_job(job_id):
                 continue
             try:
@@ -83,7 +85,7 @@ class AgentScheduler:
                     self._fire,
                     CronTrigger.from_crontab(cron, timezone="UTC"),
                     id=job_id,
-                    args=[project_id, slug],
+                    args=[project_id, slug, trigger],
                     replace_existing=True,
                     coalesce=True,
                     max_instances=1,
@@ -99,18 +101,20 @@ class AgentScheduler:
                 self._sched.remove_job(job.id)
                 self._schedules.pop(job.id, None)
 
-    def next_run(self, project_id: int, slug: str) -> datetime | None:
+    def next_run(self, project_id: int, slug: str, *, reflect: bool = False) -> datetime | None:
         if not self.running:
             return None
         times = [
             j.next_run_time
             for j in self._sched.get_jobs()
-            if j.id.startswith(f"{project_id}/{slug}/") and j.next_run_time is not None
+            if j.id.startswith(f"{project_id}/{slug}/")
+            and j.id.endswith("/reflect") == reflect
+            and j.next_run_time is not None
         ]
         return min(times) if times else None
 
-    async def _fire(self, project_id: int, slug: str) -> None:
+    async def _fire(self, project_id: int, slug: str, trigger: str = "schedule") -> None:
         try:
-            self.runtime.start_run(project_id, slug, trigger="schedule")
+            self.runtime.start_run(project_id, slug, trigger=trigger)
         except Exception:
-            log.exception("Scheduled run of agent %s failed to start", slug)
+            log.exception("Scheduled %s of agent %s failed to start", trigger, slug)

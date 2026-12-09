@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, ClassVar
 
-from sqlalchemy import JSON, Engine, create_engine, event
+from sqlalchemy import JSON, Engine, create_engine, event, inspect, text
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 
@@ -49,6 +49,34 @@ class Database:
         from . import models  # noqa: F401  (register tables)
 
         Base.metadata.create_all(self.engine)
+        self._add_missing_columns()
+
+    def _add_missing_columns(self) -> None:
+        """Additive schema changes only: add columns that are new since the database was created.
+
+        Not a migration framework: renamed or removed columns, or new columns without a default
+        that are required, still need a fresh database.
+        """
+        insp = inspect(self.engine)
+        with self.engine.begin() as conn:
+            for table in Base.metadata.sorted_tables:
+                if not insp.has_table(table.name):
+                    continue
+                existing = {c["name"] for c in insp.get_columns(table.name)}
+                for col in table.columns:
+                    if col.name in existing:
+                        continue
+                    ddl = f'ALTER TABLE "{table.name}" ADD COLUMN "{col.name}" {col.type.compile(self.engine.dialect)}'
+                    default = getattr(col.default, "arg", None)
+                    if not col.nullable:
+                        if not isinstance(default, (str, int, float, bool)):
+                            raise RuntimeError(
+                                f"Column {table.name}.{col.name} is new and required: delete the database to recreate it"
+                            )
+                        ddl += " NOT NULL DEFAULT " + (
+                            repr(default) if isinstance(default, str) else str(int(default))
+                        )
+                    conn.execute(text(ddl))
 
     @contextmanager
     def session(self) -> Generator[Session]:

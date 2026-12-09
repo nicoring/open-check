@@ -2,9 +2,10 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { fireEvent, render, screen } from '@testing-library/react'
 import type { ReactNode } from 'react'
 import { MemoryRouter } from 'react-router-dom'
-import type { Finding, Frame, ResolvedPanel } from '../api'
+import type { ActionRequest, Finding, Frame, ResolvedPanel } from '../api'
 import { rowsToFrames, statusLevel, thresholdStatus, toSeries, toStats, toStatusItems } from '../frames'
 import { duration, findingRank, relTime, splitDocument, stepSummary } from '../lib'
+import { ActionCard } from './actions'
 import { DocumentView } from './document'
 import { FindingCard } from './findings'
 import { PanelCard } from './panels'
@@ -200,5 +201,39 @@ describe('lib', () => {
         { type: 'code', title: 'b', data: {}, duration_ms: 40, ok: true },
       ]),
     ).toBe('1 data call · 1 code run · 40 ms')
+  })
+})
+
+describe('ActionCard', () => {
+  const base: ActionRequest = {
+    id: 7,
+    run_id: 3,
+    agent: 'customer-success',
+    source: 'crm',
+    tool: 'log_task',
+    args: { account_id: 'copperleaf' },
+    reason: 'Critical renewal risk',
+    tool_call_id: 'call_1',
+    status: 'pending',
+    note: '',
+    result: null,
+    created_at: new Date().toISOString(),
+    resolved_at: null,
+  }
+
+  it('explains that the run is paused and asks for a decision with a note', () => {
+    wrap(<ActionCard action={base} />)
+    expect(screen.getByText('crm.log_task')).toBeTruthy()
+    expect(screen.getByText(/run is paused on this call/)).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Approve' })).toBeTruthy()
+    expect(screen.getByPlaceholderText(/Optional note for the agent/)).toBeTruthy()
+  })
+
+  it('runs conversation requests right away and shows decided ones with the note', () => {
+    wrap(<ActionCard action={{ ...base, tool_call_id: null }} />)
+    expect(screen.getByRole('button', { name: 'Approve & run' })).toBeTruthy()
+    wrap(<ActionCard action={{ ...base, id: 8, status: 'rejected', note: 'Jonas already called' }} />)
+    expect(screen.getByText('rejected')).toBeTruthy()
+    expect(screen.getByText('Jonas already called')).toBeTruthy()
   })
 })

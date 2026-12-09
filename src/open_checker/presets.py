@@ -6,6 +6,7 @@ with permission, the agents) can change it. Nothing in this module is consulted 
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -65,9 +66,10 @@ Use `propose_change` so the next run is better than this one.
   2027-01-01; CSM is Jonas"). Append short, dated notes to the right page.
 - **Rule** — a binding instruction from the team, ideally one line, with an expiry date when it is
   temporary ("Don't flag Everfield's report_viewed gap until 2027-01-15: SDK migration").
-- **Playbook change** — a better way to do a recurring task. Replace the whole page, and keep what works.
-- **Instructions change** — what an agent should focus on or how it should write. Only when the team
-  asked for it or feedback shows a pattern.
+- **Approach change** — a better way for an agent to reach its goal (`update_approach`): which steps,
+  sources, thresholds and exceptions. Rewrite the whole list and keep what works.
+- **Playbook change** — a better way to do a task several agents share. Replace the whole page.
+- **Goal** — what the team cares about. Never changed by an agent; if it seems wrong, say so.
 
 Always give the reason: what you observed or what the human said.
 """,
@@ -80,8 +82,15 @@ class Preset:
     label: str
     description: str
     defaults: dict[str, Any] = field(default_factory=dict)
-    instructions: str = ""
+    goal: str = ""
+    approach: str = ""
 
+
+LEARNS = {
+    "policy": {"approach": "auto_if_evals"},
+    "learning": {"reflect": "0 5 * * 1"},
+}
+"""Task agents improve their approach weekly; changes apply when their test cases still pass."""
 
 PRESETS: dict[str, Preset] = {
     p.key: p
@@ -89,9 +98,48 @@ PRESETS: dict[str, Preset] = {
         Preset(
             "blank",
             "Blank agent",
-            "Start from scratch: you write the instructions.",
+            "Start from scratch: you write the goal, the agent learns the approach with you.",
             {"tools": ["sources", "code", "knowledge"]},
-            "Describe what this agent should do, for whom, and what a good result looks like.",
+            """What outcome do you care about, for whom, and how do you know it's going well? Be specific about
+what matters to you and what doesn't.""",
+            """1. Describe the first thing you would check, and where (which source or dashboard).
+2. Then the next one. The agent improves these steps from your feedback.""",
+        ),
+        Preset(
+            "csm",
+            "Customer success manager",
+            "Keeps your customers healthy and growing: spots churn risks and expansion early and makes "
+            "sure someone acts on them.",
+            {
+                "tools": ["sources", "code", "knowledge", "dashboards"],
+                "skills": ["playbooks/briefing-style.md", "playbooks/investigating.md"],
+                "output": {"findings": True},
+                "triggers": [{"type": "schedule", "cron": "0 7 * * 1-5"}],
+                **LEARNS,
+            },
+            """No customer churns or shrinks without us seeing it coming, and no expansion opportunity goes
+unnoticed.
+
+What I care about, in this order:
+- **Renewals at risk**: any customer whose renewal is within 90 days and whose engagement or
+  sentiment is slipping.
+- **Customer-facing problems**: errors or incidents that hit a customer's workflow, before they
+  escalate.
+- **Expansion**: customers close to their seat limit or adopting advanced features.
+
+What I don't need: noise about healthy customers, or internal issues no customer notices.
+
+Good looks like: every item names the customer, the evidence, what's at stake (ARR, renewal date)
+and who should do what by when.""",
+            """1. List all customers with their ARR, renewal date and owner (CSM).
+2. For each, compare recent usage with the same weekdays of earlier weeks; note drops over 20%.
+3. Check open support tickets and NPS: unhappy or urgent tickets raise the risk.
+4. Check service health per customer and recent deploys for errors that hit them.
+5. Combine the signals per customer: a usage drop matters more with unhappy tickets and a near
+   renewal. Rule out broken tracking before calling it a usage problem.
+6. Report each risk or opportunity as a finding with a priority (`critical`, `high`, `medium`,
+   `low`) and a category (`risk`, `incident`, `data-quality`, `opportunity`).
+7. For each critical renewal risk, create a follow-up task for the customer's CSM in the CRM.""",
         ),
         Preset(
             "check",
@@ -103,13 +151,15 @@ PRESETS: dict[str, Preset] = {
                 "skills": ["playbooks/briefing-style.md", "playbooks/investigating.md"],
                 "output": {"findings": True},
                 "triggers": [{"type": "schedule", "cron": "0 7 * * 1-5"}],
+                **LEARNS,
             },
-            """\
-Go through all customers and look for anything unusual or actionable across the sources: usage
-changes, unhappy customers, errors that affect them, broken tracking, and opportunities.
-
-Label each finding with one priority — `critical`, `high`, `medium` or `low` — and a category such as
-`risk`, `incident`, `data-quality` or `opportunity`.""",
+            """Nothing that needs attention goes unnoticed: unusual or actionable changes across our sources are
+reported early, with evidence, and nothing else.""",
+            """1. Go through every source and every customer.
+2. Look for usage changes, unhappy customers, errors that affect them, broken tracking and
+   opportunities. Compare with normal (baselines in the facts, or earlier weeks).
+3. Report each as a finding labelled with one priority (`critical`, `high`, `medium`, `low`) and a
+   category (`risk`, `incident`, `data-quality`, `opportunity`).""",
         ),
         Preset(
             "explore",
@@ -117,9 +167,11 @@ Label each finding with one priority — `critical`, `high`, `medium` or `low` �
             "Explores the sources and proposes facts (baselines, profiles, how sources connect) for the "
             "other agents to use. Run it once at setup, then occasionally.",
             {"tools": ["sources", "code", "knowledge"], "skills": ["playbooks/learning-normal.md"]},
-            """\
-Explore every data source and learn what normal looks like. Propose what you learn as facts.
-Your document summarizes what you learned and lists open questions for the team.""",
+            """The other agents know what normal looks like: baselines, customer profiles and how the sources
+connect are written down as facts.""",
+            """1. Explore every data source and what its tools return.
+2. Work out baselines, profiles and how the sources connect.
+3. Propose each as a fact. Summarize what you learned and list open questions for the team.""",
         ),
         Preset(
             "analyst",
@@ -130,9 +182,10 @@ Your document summarizes what you learned and lists open questions for the team.
                 "tools": ["sources", "code", "knowledge", "dashboards", "workspace"],
                 "skills": ["playbooks/investigating.md", "playbooks/writing-knowledge.md"],
             },
-            """\
-You help the team understand what the other agents report and what the data says. Answer with
-evidence. When the team corrects you or the agents, propose the right change so it sticks.""",
+            """The team understands what the agents report and what the data says, and their corrections stick.""",
+            """1. Answer with evidence from the sources, citing numbers.
+2. When the team corrects you or the agents, propose the change that makes it stick (a fact, a
+   rule, or an improvement to an agent's approach).""",
         ),
         Preset(
             "triage",
@@ -141,36 +194,29 @@ evidence. When the team corrects you or the agents, propose the right change so 
             {
                 "tools": ["sources", "code", "knowledge", "dashboards"],
                 "skills": ["playbooks/investigating.md"],
-                "triggers": [{"type": "agent", "agent": "daily-customer-health", "when": "critical"}],
+                "triggers": [{"type": "agent", "agent": "customer-success", "when": "critical"}],
             },
-            """\
-You receive the critical findings of another agent. For each, investigate the likely cause and the
-impact in more depth, and write a short brief for the person who has to act: what happened, why,
-what is at stake, and the two or three concrete next steps.""",
-        ),
-        Preset(
-            "reflection",
-            "Reflection (self-improvement)",
-            "Reviews recent runs, feedback and eval results, and proposes improvements to rules, "
-            "playbooks and instructions.",
-            {
-                "tools": ["knowledge", "workspace"],
-                "skills": ["playbooks/writing-knowledge.md"],
-                "triggers": [{"type": "schedule", "cron": "0 6 * * 1"}],
-            },
-            """\
-Review how the agents of this workspace have been doing: read recent runs, the team's feedback and
-comments, and the latest evaluation results.
-
-Look for patterns: the same correction made more than once, findings repeatedly rated not useful,
-eval cases that fail, rules that expired or contradict each other, playbooks that are ignored.
-Propose consolidated changes — one rule instead of three similar notes, a clearer playbook, a sharper
-instruction — each with the evidence that motivates it. Prefer few, well-argued proposals.
-
-Your document lists what you looked at, what you propose and why, and what you deliberately left alone.""",
+            """Whoever has to act on a critical finding gets a brief they can act on right away.""",
+            """1. For each critical finding you receive, investigate the likely cause and the impact in depth.
+2. Write a short brief: what happened, why, what is at stake, and two or three concrete next
+   steps with owners.""",
         ),
     ]
 }
+
+
+_BLOCK_START = re.compile(r"^(\s*$|[-*] |\d+\. |#)")
+
+
+def unwrap(text: str) -> str:
+    """Join hard-wrapped lines, so each paragraph, bullet and step is one line (nicer to edit and diff)."""
+    out: list[str] = []
+    for line in text.splitlines():
+        if out and out[-1].strip() and not _BLOCK_START.match(line):
+            out[-1] = out[-1].rstrip() + " " + line.strip()
+        else:
+            out.append(line)
+    return "\n".join(out)
 
 
 def agent_file(preset: str, name: str, description: str = "", **overrides: Any) -> str:
@@ -182,7 +228,8 @@ def agent_file(preset: str, name: str, description: str = "", **overrides: Any) 
         **p.defaults,
         **overrides,
     }
-    data.setdefault("instructions", p.instructions)
+    data.setdefault("goal", unwrap(p.goal))
+    data.setdefault("approach", unwrap(p.approach))
     return AgentDef.model_validate(data).to_file()
 
 

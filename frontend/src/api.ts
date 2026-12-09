@@ -2,7 +2,7 @@
 
 export type Health = 'good' | 'watch' | 'critical' | 'unknown'
 export type FindingState = 'new' | 'ongoing' | 'resolved'
-export type RunStatus = 'queued' | 'running' | 'succeeded' | 'failed'
+export type RunStatus = 'queued' | 'running' | 'waiting' | 'succeeded' | 'failed'
 export type FileKind = 'fact' | 'playbook' | 'rule' | 'agent' | 'dashboard' | 'query' | 'eval'
 export type Autonomy = 'suggest' | 'auto_if_evals' | 'auto'
 export type ToolPolicy = 'allow' | 'ask' | 'block'
@@ -166,6 +166,7 @@ export interface Trigger {
 }
 
 export interface Policy {
+  approach: Autonomy
   facts: Autonomy
   rules: Autonomy
   playbooks: Autonomy
@@ -189,11 +190,37 @@ export interface Agent {
   output: { findings: boolean; schema: Record<string, unknown> | null }
   limits: { requests: number; tool_calls: number; minutes: number }
   policy: Policy
+  learning: Learning
   enabled: boolean
+  /** What the person behind the agent cares about. Owned by humans. */
+  goal: string
+  /** How the agent goes about it, step by step. Learned and improved by the agent. */
+  approach: string
+  /** Everything else in the file body. */
   instructions: string
   next_run_at: string | null
+  next_reflection_at: string | null
   last_run: RunBrief | null
+  last_reflection: RunBrief | null
   eval_cases: number
+}
+export interface Learning {
+  reflect: string | null
+  lookback_days: number
+}
+export interface ApproachChange {
+  revision_id: number
+  created_at: string
+  author: string
+  reason: string
+  proposal_id: number | null
+  before: string
+  after: string
+}
+export interface AgentLearning {
+  approach_history: ApproachChange[]
+  reflections: RunBrief[]
+  pending: Proposal[]
 }
 
 export interface Preset {
@@ -284,7 +311,10 @@ export interface ActionRequest {
   tool: string
   args: Record<string, unknown>
   reason: string
+  /** Set when the run is paused on this call: deciding resumes it. */
+  tool_call_id: string | null
   status: 'pending' | 'approved' | 'rejected' | 'failed'
+  note: string
   result: { value?: unknown; error?: string } | null
   created_at: string
   resolved_at: string | null
@@ -343,10 +373,10 @@ export interface Proposal {
   id: number
   path: string
   kind: FileKind
-  mode: 'append' | 'replace'
+  mode: 'append' | 'replace' | 'delete'
   content: string
   reason: string
-  source: 'run' | 'chat' | 'comment' | 'user'
+  source: 'run' | 'reflect' | 'chat' | 'comment' | 'user'
   source_ref: string | null
   agent: string | null
   status: 'pending' | 'accepted' | 'rejected'
@@ -514,6 +544,8 @@ export const api = {
   updateAgent: (pid: number, slug: string, body: Partial<Agent>) => put<Agent>(`/api/projects/${pid}/agents/${slug}`, body),
   deleteAgent: (pid: number, slug: string) => del(`/api/projects/${pid}/agents/${slug}`),
   startRun: (pid: number, slug: string, input = '') => post<RunBrief>(`/api/projects/${pid}/agents/${slug}/runs`, { input }),
+  reflect: (pid: number, slug: string) => post<RunBrief>(`/api/projects/${pid}/agents/${slug}/reflect`),
+  learning: (pid: number, slug: string) => get<AgentLearning>(`/api/projects/${pid}/agents/${slug}/learning`),
 
   runs: (pid: number, params: { agent?: string; include_evals?: boolean; limit?: number } = {}) =>
     get<RunBrief[]>(`/api/projects/${pid}/runs?${q(params)}`),
@@ -528,8 +560,8 @@ export const api = {
   ) => post<Comment>(`/api/projects/${pid}/comments`, body),
 
   actions: (pid: number) => get<ActionRequest[]>(`/api/projects/${pid}/actions`),
-  approveAction: (id: number) => post<ActionRequest>(`/api/actions/${id}/approve`),
-  rejectAction: (id: number) => post<ActionRequest>(`/api/actions/${id}/reject`),
+  approveAction: (id: number, note = '') => post<ActionRequest>(`/api/actions/${id}/approve`, { note }),
+  rejectAction: (id: number, note = '') => post<ActionRequest>(`/api/actions/${id}/reject`, { note }),
   snapshots: (pid: number) => get<Snapshot[]>(`/api/projects/${pid}/snapshots`),
 
   files: (pid: number) => get<FileInfo[]>(`/api/projects/${pid}/files`),

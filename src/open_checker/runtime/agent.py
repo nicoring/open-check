@@ -12,8 +12,8 @@ from dataclasses import dataclass, field
 from datetime import date
 from typing import Any, Protocol
 
-from pydantic import BaseModel
-from pydantic_ai import Agent, ModelRetry, RunContext
+from pydantic_ai import Agent, DeferredToolRequests, ModelRetry, RunContext
+from pydantic_ai.exceptions import ApprovalRequired as PauseForApproval
 from pydantic_ai.models import Model
 from sqlalchemy import select
 
@@ -21,7 +21,7 @@ from ..config import DEMO_MODEL
 from ..connectors.registry import ApprovalRequired, ConnectorSet
 from ..domain import PanelProblem, extract_panels, missing_required, output_model
 from ..frames import summarize
-from ..knowledge.defs import AgentDef, DefinitionError, PanelSpec, QuerySpec
+from ..knowledge.defs import AgentDef, DefinitionError, OutputSpec, PanelSpec, QuerySpec
 from ..knowledge.store import InvalidPath, Store
 from ..models import Comment, EvalRun, Finding, Project, Run
 from .codemode import CodeSandbox, code_mode_api_doc
@@ -35,6 +35,8 @@ class RuntimeHooks(Protocol):
     def request_approval(self, deps: AgentDeps, req: ApprovalRequired, reason: str) -> str: ...
 
     async def run_child(self, deps: AgentDeps, slug: str, input: str) -> str: ...
+
+    def action_done(self, deps: AgentDeps, tool_call_id: str, result: dict[str, Any]) -> None: ...
 
 
 @dataclass
@@ -56,7 +58,14 @@ class AgentDeps:
     dry_run: bool = False
     """Eval runs: proposals, approvals and child agents are simulated, nothing is written."""
     depth: int = 0
+    reflect: bool = False
+    """A reflection run: the agent reviews its own recent work instead of doing its task."""
     proposals: list[int] = field(default_factory=list)
+
+    @property
+    def can_pause(self) -> bool:
+        """Runs (not conversations or evals) pause for approval and resume once a human decides."""
+        return self.source == "run" and not self.dry_run and self.run_id is not None
 
 
 # =========================================================================== tools: sources
@@ -67,21 +76,37 @@ async def call_tool(
 ) -> str:
     """Call one tool of a data source, e.g. source='crm', tool='list_accounts'.
 
-    Some tools need human approval (their policy is 'ask'): then the call is queued for a human and
-    ``reason`` is shown to them. Say why you want to make the call.
+    Some tools need human approval (their policy is 'ask'): the run then pauses until a human
+    approves or rejects the call, shown with your ``reason``, and you get the result (or their
+    answer) back. Say why you want to make the call.
     """
-    with ctx.deps.recorder.timed("tool", f"{source}.{tool}", args=args or {}) as res:
+    deps, approved = ctx.deps, ctx.tool_call_approved
+    pause, result = False, None
+    with deps.recorder.timed("tool", f"{source}.{tool}", args=args or {}) as res:
+        if approved:
+            res["approval"] = "approved by a human"
         try:
-            result = await ctx.deps.connectors.call(source, tool, args or {})
+            result = await deps.connectors.call(source, tool, args or {}, approved=approved)
         except ApprovalRequired as req:
-            msg = ctx.deps.hooks.request_approval(ctx.deps, req, reason)
-            res["approval"] = msg
-            return msg
+            if deps.can_pause:
+                res["approval"] = "waiting for a human to approve"
+                pause = True
+            else:
+                msg = deps.hooks.request_approval(deps, req, reason)
+                res["approval"] = msg
+                return msg
         except Exception as e:
             res["_failed"] = True
             res["error"] = str(e)
+            if approved and ctx.tool_call_id:
+                deps.hooks.action_done(deps, ctx.tool_call_id, {"error": str(e)})
             raise ModelRetry(str(e)) from e
-        res["result_preview"] = preview(result, 400)
+        else:
+            res["result_preview"] = preview(result, 400)
+    if pause:
+        raise PauseForApproval(metadata={"reason": reason, "source": source, "tool": tool})
+    if approved and ctx.tool_call_id:
+        deps.hooks.action_done(deps, ctx.tool_call_id, {"value": result})
     return preview(result, 20_000)
 
 
@@ -125,18 +150,42 @@ async def propose_change(
 ) -> str:
     """Propose a change to a workspace file. Humans review it unless your policy allows applying it.
 
+    - Your own approach: use `update_approach` instead.
     - Facts (``customers/x.md``, ``baselines.md``, …): durable knowledge. Use mode='append' to add a note.
     - Rules (``rules/<name>.md``): one short binding statement. Front matter may set ``applies_to`` (list of
       agent slugs) and ``expires`` (YYYY-MM-DD). Use when a human states something that must always hold.
     - Playbooks (``playbooks/x.md``) and agent instructions (``agents/<slug>.md``): how work is done. Use
       mode='replace' with the complete new content.
     - Dashboards (``dashboards/x.yaml``) and eval cases (``evals/<agent>/x.yaml``): mode='replace' with full YAML.
+    - mode='delete' (content ignored) retires a file, e.g. a rule that is now part of your approach.
 
     ``reason`` explains why, citing what you observed or what the human said.
     """
-    if mode not in ("append", "replace"):
-        raise ModelRetry("mode must be 'append' or 'replace'")
+    if mode not in ("append", "replace", "delete"):
+        raise ModelRetry("mode must be 'append', 'replace' or 'delete'")
+    return await _propose(ctx.deps, path, content, reason, mode)
+
+
+async def update_approach(ctx: RunContext[AgentDeps], approach: str, reason: str) -> str:
+    """Replace your approach (the `## Approach` section of your file) with an improved version.
+
+    Your approach is how you go about your goal, step by step: what to check, in which order, with
+    which sources, tools and dashboards, which thresholds and exceptions matter. Write the complete
+    new approach as a numbered markdown list; keep the steps that work. Your goal is not yours to
+    change. ``reason`` cites the evidence (feedback, corrections, results, failures).
+    """
     deps = ctx.deps
+    try:
+        current = deps.store.agent(deps.agent.slug)
+    except (KeyError, DefinitionError) as e:
+        raise ModelRetry(f"Can't read your definition: {e}") from e
+    if not approach.strip():
+        raise ModelRetry("The approach can't be empty.")
+    updated = current.model_copy(update={"approach": approach.strip()})
+    return await _propose(deps, current.path, updated.to_file(), reason, "replace")
+
+
+async def _propose(deps: AgentDeps, path: str, content: str, reason: str, mode: str) -> str:
     if deps.dry_run:
         deps.recorder.note(
             f"Would propose a change to {path} (eval run: not saved)", content=content, reason=reason
@@ -325,11 +374,32 @@ async def run_agent(ctx: RunContext[AgentDeps], slug: str, input: str) -> str:
 TOOL_GROUPS: dict[str, list[Any]] = {
     "sources": [call_tool],
     "code": [run_code],
-    "knowledge": [search_knowledge, read_page, propose_change],
+    "knowledge": [search_knowledge, read_page, propose_change, update_approach],
     "dashboards": [list_dashboards, run_dashboard, dashboard_options],
     "workspace": [recent_runs, read_run, recent_feedback, eval_results],
     "agents": [run_agent],
 }
+REFLECT_TOOLS: list[Any] = [
+    search_knowledge,
+    read_page,
+    propose_change,
+    update_approach,
+    recent_runs,
+    read_run,
+    recent_feedback,
+    eval_results,
+]
+
+
+def tools_for(agent: AgentDef, *, reflect: bool = False) -> list[Any]:
+    if reflect:
+        return list(REFLECT_TOOLS)
+    tools: list[Any] = []
+    for group in agent.tools:
+        tools.extend(t for t in TOOL_GROUPS.get(group, []) if t not in tools)
+    if "code" in agent.tools and call_tool not in tools:
+        tools.append(call_tool)  # tools that need approval can't be called from code
+    return tools
 
 
 # =========================================================================== instructions
@@ -393,6 +463,28 @@ def _source_section(cs: ConnectorSet, code_mode: bool) -> str:
     return "\n\n".join(out)
 
 
+REFLECT = """\
+## Reflection (this run)
+You are not doing your task now: you are reflecting on how your recent work served your goal, so
+that your next runs are better. Below is what happened since your last reflection: your runs,
+the team's feedback and corrections, approvals, changes they accepted or rejected, and test results.
+
+1. Look for patterns, not single events: the same correction twice, findings repeatedly rated not
+   useful (or useful), steps that failed or never yielded anything, questions the team keeps asking,
+   tests that fail.
+2. Improve your approach with `update_approach`: keep what works, add or sharpen steps the evidence
+   asks for (which sources, thresholds, exceptions, order), remove what doesn't help. One coherent
+   numbered list, not an appended log.
+3. Consolidate memory: fold rules that only apply to you into your approach and retire them
+   (`propose_change` mode='delete'), merge duplicate notes, and propose durable facts you learned.
+4. Never re-propose a change the team rejected unless there is new evidence, and never touch your goal:
+   if the goal itself seems wrong, say so in your document.
+5. If nothing needs to change, change nothing.
+
+Your document: what you reviewed (with run ids), what you changed or proposed and why, what you
+deliberately left alone, and questions for the team."""
+
+
 def build_instructions(deps: AgentDeps, *, context: str = "") -> str:
     a, store = deps.agent, deps.store
     parts = [MECHANICS, f"Today is {deps.today.isoformat()} ({deps.today.strftime('%A')})."]
@@ -406,7 +498,24 @@ def build_instructions(deps: AgentDeps, *, context: str = "") -> str:
         ]
         parts.append("## Rules (binding, set by the team)\n" + "\n".join(lines))
 
-    parts.append(f"## You are: {a.name}\n{a.description}\n\n{a.instructions}".strip())
+    parts.append(f"## You are: {a.name}\n{a.description}".strip())
+    if a.goal:
+        parts.append(
+            "## Your goal (set by the team; everything you do serves it, and you never change it)\n" + a.goal
+        )
+    if a.approach:
+        parts.append(
+            "## Your approach (learned: follow it step by step; when feedback or results show a better way, "
+            "improve it with `update_approach`)\n" + a.approach
+        )
+    if a.instructions:
+        parts.append(("## Notes\n" if a.goal or a.approach else "") + a.instructions)
+    if deps.reflect:
+        parts.append(REFLECT)
+        parts.append("## Facts (the team's shared knowledge)\n" + store.render_facts())
+        if context:
+            parts.append(context)
+        return "\n\n".join(parts)
     if a.output.findings:
         parts.append(
             "Report things that need attention as `findings` as well as in the document. Reuse the key of a "
@@ -447,32 +556,42 @@ def build_instructions(deps: AgentDeps, *, context: str = "") -> str:
 # =========================================================================== factory
 
 
-def resolve_model(model: str, agent: AgentDef) -> Model | str:
+def resolve_model(model: str, agent: AgentDef, *, reflect: bool = False) -> Model | str:
     if model == DEMO_MODEL:
         from ..demo.model import demo_model
 
-        return demo_model(agent.preset or "analyst")
+        return demo_model("reflect" if reflect else agent.preset or "analyst")
     return model
 
 
-def build_agent(model: str, agent: AgentDef, *, chat: bool = False) -> Agent[AgentDeps, Any]:
-    tools: list[Any] = []
-    for group in agent.tools:
-        tools.extend(TOOL_GROUPS.get(group, []))
-    output: type[BaseModel] | type[str] = str if chat else output_model(agent.output)
+def build_agent(
+    model: str, agent: AgentDef, *, chat: bool = False, reflect: bool = False
+) -> Agent[AgentDeps, Any]:
+    tools = tools_for(agent, reflect=reflect)
+    if chat:
+        output: Any = str
+    else:
+        # a run can end early, paused on tool calls that need a human's approval
+        output = [output_model(OutputSpec() if reflect else agent.output), DeferredToolRequests]
     pa: Agent[AgentDeps, Any] = Agent(
-        resolve_model(model, agent), deps_type=AgentDeps, output_type=output, tools=tools, retries=3
+        resolve_model(model, agent, reflect=reflect),
+        deps_type=AgentDeps,
+        output_type=output,
+        tools=tools,
+        retries=3,
     )
 
     if not chat:
 
         @pa.output_validator
         def _validate(ctx: RunContext[AgentDeps], out: Any) -> Any:
+            if isinstance(out, DeferredToolRequests):
+                return out
             try:
                 extract_panels(out.document)
             except PanelProblem as e:
                 raise ModelRetry(str(e)) from e
-            schema = agent.output.schema_
+            schema = None if reflect else agent.output.schema_
             if schema is not None and (missing := missing_required(schema, out.data)):
                 raise ModelRetry(f"`data` is missing required keys: {missing}")
             return out

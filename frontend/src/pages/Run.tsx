@@ -1,7 +1,8 @@
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery } from '@tanstack/react-query'
 import { useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
-import { api, type ActionRequest, type Expectation, type Finding, type RunDetail } from '../api'
+import { api, type Expectation, type Finding, type RunDetail } from '../api'
+import { ActionCard } from '../components/actions'
 import { CommentList, Commentable } from '../components/comments'
 import { DocumentView } from '../components/document'
 import { FindingCard } from '../components/findings'
@@ -19,7 +20,10 @@ export function RunPage() {
   const run = useQuery({
     queryKey: ['run', runId],
     queryFn: () => api.run(runId),
-    refetchInterval: (q) => (q.state.data && ['succeeded', 'failed'].includes(q.state.data.status) ? false : 1000),
+    refetchInterval: (q) => {
+      const st = q.state.data?.status
+      return st === 'succeeded' || st === 'failed' ? false : st === 'waiting' ? 4000 : 1000
+    },
   })
   const [asking, setAsking] = useState<{ open: boolean; finding: Finding | null }>({ open: false, finding: null })
   const [savingCase, setSavingCase] = useState(false)
@@ -44,7 +48,7 @@ export function RunPage() {
         subtitle={
           <span className="flex flex-wrap gap-x-3 gap-y-1">
             <span>
-              {r.trigger === 'agent' ? 'handed over' : r.trigger} · {relTime(r.created_at)} · {duration(r.started_at, r.finished_at)}
+              {r.trigger === 'agent' ? 'handed over' : r.trigger === 'reflect' ? 'reflection' : r.trigger} · {relTime(r.created_at)} · {duration(r.started_at, r.finished_at)}
             </span>
             <span className="font-mono text-xs">{r.model}</span>
             {r.usage.source_calls !== undefined ? <span>{r.usage.source_calls} source calls</span> : null}
@@ -91,9 +95,21 @@ export function RunPage() {
           <ErrorNote error={r.error} />
         </div>
       ) : null}
+      {r.status === 'waiting' ? (
+        <Card className="mb-4 flex items-start gap-3 border-amber-300 bg-amber-50/60 p-4 text-sm">
+          <Icon name="shield" className="mt-0.5 size-4 shrink-0 text-amber-700" />
+          <div>
+            <div className="font-medium text-amber-900">Paused for your approval</div>
+            <div className="text-stone-700">
+              The agent wants to make {r.actions.filter((a) => a.status === 'pending').length === 1 ? 'a call' : 'calls'} that your source permissions set to “ask”.
+              Nothing has been executed. Approve or reject below (a note helps it understand): the run then continues with the result or your answer.
+            </div>
+          </div>
+        </Card>
+      ) : null}
       {r.actions.length ? (
         <div className="mb-6 space-y-2">
-          <SectionTitle>Actions requested</SectionTitle>
+          <SectionTitle>{r.status === 'waiting' ? 'Waiting for your decision' : 'Actions requested'}</SectionTitle>
           {r.actions.map((a) => (
             <ActionCard key={a.id} action={a} />
           ))}
@@ -103,8 +119,10 @@ export function RunPage() {
         <div className="space-y-6 lg:col-span-3">
           {active ? (
             <Card className="flex items-center gap-2 p-5 text-sm text-stone-600">
-              <Spinner /> The agent is working. Its steps appear on the right as they happen.
+              <Spinner /> {r.trigger === 'reflect' ? 'The agent is reflecting on its recent work.' : 'The agent is working.'} Its steps appear on the right as they happen.
             </Card>
+          ) : r.status === 'waiting' ? (
+            <Card className="p-5 text-sm text-stone-600">The document is written once the run continues.</Card>
           ) : r.document ? (
             <Card className="p-6">
               <Commentable target={{ projectId: pid, type: 'run', id: String(r.id), runId: r.id }}>
@@ -164,49 +182,6 @@ export function RunPage() {
       <AskDrawer projectId={pid} agent={r.agent} runId={r.id} finding={asking.finding} open={asking.open} onClose={() => setAsking({ open: false, finding: null })} />
       {savingCase ? <SaveCaseModal run={r} onClose={() => setSavingCase(false)} /> : null}
     </div>
-  )
-}
-
-export function ActionCard({ action }: { action: ActionRequest }) {
-  const qc = useQueryClient()
-  const approve = useMutation({ mutationFn: () => api.approveAction(action.id), onSuccess: () => void qc.invalidateQueries() })
-  const reject = useMutation({ mutationFn: () => api.rejectAction(action.id), onSuccess: () => void qc.invalidateQueries() })
-  return (
-    <Card className={cx('p-4', action.status === 'pending' && 'border-amber-300 bg-amber-50/40')}>
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="min-w-0">
-          <div className="flex items-center gap-2">
-            <Icon name="shield" className="size-4 text-stone-500" />
-            <span className="font-mono text-sm font-medium">
-              {action.source}.{action.tool}
-            </span>
-            <span className="text-xs text-stone-500">
-              {action.agent ? `requested by ${action.agent}` : ''} · {relTime(action.created_at)}
-            </span>
-          </div>
-          {action.reason ? <p className="mt-1 text-sm text-stone-700">{action.reason}</p> : null}
-          <pre className="mt-2 overflow-auto rounded bg-stone-50 p-2 text-xs">{JSON.stringify(action.args, null, 2)}</pre>
-          {action.result ? (
-            <pre className={cx('mt-2 max-h-40 overflow-auto rounded p-2 text-xs', action.result.error ? 'bg-red-50 text-critical-ink' : 'bg-green-50 text-good-ink')}>
-              {action.result.error ?? JSON.stringify(action.result.value, null, 2)}
-            </pre>
-          ) : null}
-        </div>
-        {action.status === 'pending' ? (
-          <div className="flex gap-2">
-            <Button size="sm" variant="ghost" loading={reject.isPending} onClick={() => reject.mutate()}>
-              Reject
-            </Button>
-            <Button size="sm" variant="primary" icon="check" loading={approve.isPending} onClick={() => approve.mutate()}>
-              Approve & run
-            </Button>
-          </div>
-        ) : (
-          <span className="rounded bg-stone-100 px-2 py-0.5 text-xs font-medium text-stone-600">{action.status}</span>
-        )}
-      </div>
-      <ErrorNote error={approve.error ?? reject.error} />
-    </Card>
   )
 }
 

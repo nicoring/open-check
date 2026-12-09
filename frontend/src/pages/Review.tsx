@@ -5,7 +5,7 @@ import { ProposalCard } from '../components/proposals'
 import { Card, EmptyState, Loading, PageHeader, SectionTitle } from '../ui'
 import { cx } from '../lib'
 import { useProjectId } from '../hooks'
-import { ActionCard } from './Run'
+import { ActionCard } from '../components/actions'
 
 export function ReviewPage() {
   const pid = useProjectId()
@@ -24,14 +24,14 @@ export function ReviewPage() {
       {pending.isLoading ? <Loading /> : null}
       {empty ? (
         <EmptyState icon="inbox" title="Nothing waiting">
-          Agents propose changes to facts, rules, playbooks, dashboards and their own instructions as they learn. Actions on sources set to “ask” wait here for approval too.
+          Agents propose changes to facts, rules, playbooks, dashboards and their own instructions as they learn. Tool calls on sources set to “ask” pause their run and wait here for your approval too.
         </EmptyState>
       ) : null}
       {pendingActions.length ? (
         <section className="mb-8 space-y-2">
           <SectionTitle>Actions waiting for approval</SectionTitle>
           {pendingActions.map((a) => (
-            <ActionCard key={a.id} action={a} />
+            <ActionCard key={a.id} action={a} projectId={pid} />
           ))}
         </section>
       ) : null}
@@ -56,7 +56,7 @@ export function ReviewPage() {
           {actions.data
             ?.filter((a) => a.status !== 'pending')
             .map((a) => (
-              <ActionCard key={a.id} action={a} />
+              <ActionCard key={a.id} action={a} projectId={pid} />
             ))}
           {resolved.data && !resolved.data.some((p) => p.status !== 'pending') ? <Card className={cx('p-4 text-sm text-stone-500')}>No decided changes yet.</Card> : null}
         </div>

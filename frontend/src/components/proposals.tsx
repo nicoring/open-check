@@ -8,6 +8,7 @@ import { cx, inputCls, relTime } from '../lib'
 
 const SOURCE_LABEL: Record<Proposal['source'], string> = {
   run: 'Proposed during a run',
+  reflect: 'From a reflection',
   chat: 'From a conversation',
   comment: 'From your comment',
   user: 'Proposed by a person',
@@ -102,6 +103,7 @@ export function ProposalCard({ proposal, compact, projectId }: { proposal: Propo
     onSuccess: () => void qc.invalidateQueries(),
   })
   const pending = proposal.status === 'pending'
+  const removing = proposal.mode === 'delete'
   return (
     <div className="rounded-xl border border-stone-200 bg-white p-4 shadow-xs">
       <div className="mb-2 flex flex-wrap items-start justify-between gap-2">
@@ -110,9 +112,10 @@ export function ProposalCard({ proposal, compact, projectId }: { proposal: Propo
             <Icon name="file" className="size-4 text-stone-400" />
             <span className="rounded bg-stone-100 px-1.5 py-0.5 text-[11px] font-medium text-stone-600">{KIND_LABEL[proposal.kind] ?? proposal.kind}</span>
             <span className="font-mono text-sm font-medium text-stone-900">{proposal.path}</span>
-            {proposal.current === null && pending ? (
+            {proposal.current === null && pending && !removing ? (
               <span className="rounded bg-sky-100 px-1.5 py-0.5 text-[11px] font-semibold text-sky-800">NEW</span>
             ) : null}
+            {removing ? <span className="rounded bg-red-50 px-1.5 py-0.5 text-[11px] font-semibold text-critical-ink">REMOVE</span> : null}
           </div>
           <div className="mt-0.5 text-xs text-stone-500">
             {SOURCE_LABEL[proposal.source] ?? proposal.source}
@@ -136,6 +139,8 @@ export function ProposalCard({ proposal, compact, projectId }: { proposal: Propo
         <textarea className={cx(inputCls, 'font-mono text-xs')} rows={Math.min(16, text.split('\n').length + 2)} value={text} onChange={(e) => setText(e.target.value)} />
       ) : pending && proposal.after !== null && !compact ? (
         <Diff before={proposal.current} after={proposal.after} />
+      ) : removing ? (
+        <p className="text-xs text-stone-500">Removes the file. It stays in the history and can be restored.</p>
       ) : (
         <pre className="max-h-60 overflow-auto rounded-lg bg-stone-50 p-3 text-xs whitespace-pre-wrap text-stone-700">{proposal.content}</pre>
       )}
@@ -150,11 +155,13 @@ export function ProposalCard({ proposal, compact, projectId }: { proposal: Propo
               Run tests
             </Button>
           ) : null}
-          <Button size="sm" variant="secondary" icon="edit" onClick={() => setEditing((v) => !v)}>
-            {editing ? 'Cancel edit' : 'Edit'}
-          </Button>
+          {!removing ? (
+            <Button size="sm" variant="secondary" icon="edit" onClick={() => setEditing((v) => !v)}>
+              {editing ? 'Cancel edit' : 'Edit'}
+            </Button>
+          ) : null}
           <Button size="sm" variant="primary" icon="check" onClick={() => accept.mutate()} loading={accept.isPending}>
-            {editing ? 'Save & accept' : 'Accept'}
+            {editing ? 'Save & accept' : removing ? 'Remove file' : 'Accept'}
           </Button>
         </div>
       ) : null}

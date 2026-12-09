@@ -8,21 +8,24 @@ from fastapi import APIRouter, HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from ..knowledge.defs import AGENT_META_KEYS, AgentDef, DefinitionError
+from ..knowledge.defs import AGENT_META_KEYS, BODY_KEYS, AgentDef, DefinitionError, parse_agent
 from ..knowledge.store import normalize_path
-from ..models import ActionRequest, Comment, Finding, Project, Proposal, Run, RunEvent, Snapshot
+from ..models import ActionRequest, Comment, Finding, Project, Proposal, Revision, Run, RunEvent, Snapshot
 from ..presets import PRESETS, agent_file
 from ..runtime.runner import AgentNotFound
 from ..scheduler import validate_cron
 from .schemas import (
+    ActionDecision,
     ActionOut,
     AgentCreate,
     AgentListOut,
     AgentOut,
+    ApproachChange,
     CommentIn,
     CommentOut,
     FeedbackIn,
     FindingOut,
+    LearningOut,
     PresetOut,
     RunBrief,
     RunDetail,
@@ -104,18 +107,18 @@ def get_agent(project_id: int, slug: str, state: StateDep, s: SessionDep) -> Age
 def update_agent(
     project_id: int, slug: str, body: dict[str, Any], state: StateDep, s: SessionDep
 ) -> AgentOut:
-    """Update an agent's configuration (any front matter key) and/or its instructions."""
+    """Update an agent's configuration (any front matter key) and/or its goal, approach and notes."""
     p = get_or_404(s, Project, project_id)
     current = _agent(state, p, slug)
-    unknown = set(body) - AGENT_META_KEYS - {"instructions"}
+    unknown = set(body) - AGENT_META_KEYS - set(BODY_KEYS)
     if unknown:
         raise HTTPException(422, f"Unknown fields: {sorted(unknown)}")
     merged = {**current.model_dump(by_alias=True), **body}
     try:
         updated = AgentDef.model_validate(merged)
-        for t in updated.triggers:
-            if t.cron:
-                validate_cron(t.cron)
+        for cron in [t.cron for t in updated.triggers] + [updated.learning.reflect]:
+            if cron:
+                validate_cron(cron)
     except (ValueError, DefinitionError) as e:
         raise HTTPException(422, str(e)) from e
     state.store(p).write(s, current.path, updated.to_file(), author="user", reason="Edited agent settings")
@@ -156,6 +159,78 @@ def start_run(project_id: int, slug: str, body: RunIn, state: StateDep, s: Sessi
     return run_brief(s, get_or_404(s, Run, run_id))
 
 
+@router.post("/projects/{project_id}/agents/{slug}/reflect", response_model=RunBrief, status_code=202)
+def start_reflection(project_id: int, slug: str, state: StateDep, s: SessionDep) -> RunBrief:
+    """Let the agent review its recent work and improve its approach and memory ("dreaming")."""
+    p = get_or_404(s, Project, project_id)
+    _agent(state, p, slug)
+    busy = s.scalars(
+        select(Run).where(
+            Run.project_id == project_id,
+            Run.agent == slug,
+            Run.status.in_(["queued", "running"]),
+            Run.trigger == "reflect",
+        )
+    ).first()
+    if busy is not None:
+        raise HTTPException(409, f"This agent is already reflecting (run {busy.id}).")
+    run_id = state.runtime.start_reflection(project_id, slug)
+    s.expire_all()
+    return run_brief(s, get_or_404(s, Run, run_id))
+
+
+@router.get("/projects/{project_id}/agents/{slug}/learning", response_model=LearningOut)
+def agent_learning(project_id: int, slug: str, state: StateDep, s: SessionDep) -> LearningOut:
+    """How the agent's approach evolved, its reflections, and pending changes to its file."""
+    p = get_or_404(s, Project, project_id)
+    a = _agent(state, p, slug)
+    history: list[ApproachChange] = []
+    for rev in s.scalars(
+        select(Revision)
+        .where(Revision.project_id == project_id, Revision.path == a.path)
+        .order_by(Revision.created_at.desc(), Revision.id.desc())
+        .limit(100)
+    ):
+        before, after = _approach_of(rev.previous), _approach_of(rev.content)
+        if before != after:
+            history.append(
+                ApproachChange(
+                    revision_id=rev.id,
+                    created_at=rev.created_at,
+                    author=rev.author,
+                    reason=rev.reason,
+                    proposal_id=rev.proposal_id,
+                    before=before,
+                    after=after,
+                )
+            )
+    reflections = s.scalars(
+        select(Run)
+        .where(Run.project_id == project_id, Run.agent == slug, Run.trigger == "reflect")
+        .order_by(Run.created_at.desc(), Run.id.desc())
+        .limit(20)
+    ).all()
+    pending = s.scalars(
+        select(Proposal)
+        .where(Proposal.project_id == project_id, Proposal.status == "pending", Proposal.agent == slug)
+        .order_by(Proposal.created_at.desc())
+    ).all()
+    return LearningOut(
+        approach_history=history,
+        reflections=[run_brief(s, r) for r in reflections],
+        pending=[proposal_out(state, s, x) for x in pending],
+    )
+
+
+def _approach_of(text: str | None) -> str:
+    if not text:
+        return ""
+    try:
+        return parse_agent("agents/x.md", text).approach.strip()
+    except DefinitionError:
+        return ""
+
+
 @router.get("/projects/{project_id}/runs", response_model=list[RunBrief])
 def list_runs(
     project_id: int, s: SessionDep, agent: str | None = None, include_evals: bool = False, limit: int = 100
@@ -187,7 +262,9 @@ def run_detail(state: AppState, s: Session, run: Run, *, events: bool = True) ->
         proposals=[
             proposal_out(state, s, p)
             for p in s.scalars(
-                select(Proposal).where(Proposal.source == "run", Proposal.source_ref == str(run.id))
+                select(Proposal).where(
+                    Proposal.source.in_(("run", "reflect")), Proposal.source_ref == str(run.id)
+                )
             )
         ],
         actions=[
@@ -297,28 +374,27 @@ def list_actions(project_id: int, s: SessionDep) -> list[ActionRequest]:
     )
 
 
+async def _decide(state: AppState, action_id: int, approve: bool, body: ActionDecision | None) -> ActionOut:
+    with state.db.session() as s:
+        get_or_404(s, ActionRequest, action_id)
+    try:
+        await state.runtime.decide_action(action_id, approve=approve, note=body.note if body else "")
+    except ValueError as e:
+        raise HTTPException(409, str(e)) from e
+    with state.db.session() as s:
+        return ActionOut.model_validate(get_or_404(s, ActionRequest, action_id))
+
+
 @router.post("/actions/{action_id}/approve", response_model=ActionOut)
-async def approve_action(action_id: int, state: StateDep) -> ActionRequest:
-    with state.db.session() as s:
-        a = get_or_404(s, ActionRequest, action_id)
-        if a.status != "pending":
-            raise HTTPException(409, f"Already {a.status}")
-    await state.runtime.execute_action(action_id)
-    with state.db.session() as s:
-        a = get_or_404(s, ActionRequest, action_id)
-        s.expunge(a)
-        return a
+async def approve_action(action_id: int, state: StateDep, body: ActionDecision | None = None) -> ActionOut:
+    """Approve a tool call. If its run is paused on it, the run continues with the result."""
+    return await _decide(state, action_id, True, body)
 
 
 @router.post("/actions/{action_id}/reject", response_model=ActionOut)
-def reject_action(action_id: int, s: SessionDep) -> ActionRequest:
-    from ..db import utcnow
-
-    a = get_or_404(s, ActionRequest, action_id)
-    if a.status != "pending":
-        raise HTTPException(409, f"Already {a.status}")
-    a.status, a.resolved_at = "rejected", utcnow()
-    return a
+async def reject_action(action_id: int, state: StateDep, body: ActionDecision | None = None) -> ActionOut:
+    """Reject a tool call; a paused run continues and is told (with the note, if any)."""
+    return await _decide(state, action_id, False, body)
 
 
 @router.get("/projects/{project_id}/snapshots", response_model=list[SnapshotOut])

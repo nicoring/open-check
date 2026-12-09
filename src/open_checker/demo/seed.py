@@ -99,7 +99,7 @@ panels:
 """
 
 CASES = {
-    "evals/daily-customer-health/finds-planted-situations.yaml": """\
+    "evals/customer-success/finds-planted-situations.yaml": """\
 title: Finds the situations that need attention
 description: The four real issues in the demo data, each only visible when sources are combined.
 expect:
@@ -109,13 +109,13 @@ expect:
   - finding: granite
   - mentions: "2.14.0"
 """,
-    "evals/daily-customer-health/quiet-on-healthy-customers.yaml": """\
+    "evals/customer-success/quiet-on-healthy-customers.yaml": """\
 title: Stays quiet about healthy customers
 expect:
   - no_finding: brightline
   - no_finding: fablewood
 """,
-    "evals/daily-customer-health/actionable.yaml": """\
+    "evals/customer-success/actionable.yaml": """\
 title: Recommendations are actionable
 expect:
   - judge: Every finding names who should act (a person or a team) and what they should do.
@@ -138,27 +138,23 @@ def seed_demo(session: Session, workspace_root: Path) -> Project:
     for source, desc in DEMO_SOURCES.items():
         session.add(
             Connector(
-                project_id=project.id, name=source, kind="demo", description=desc, config={"source": source}
+                project_id=project.id,
+                name=source,
+                kind="demo",
+                description=desc,
+                config={"source": source},
+                # writing to the CRM needs a human's OK: the run pauses until someone decides
+                tool_policy={"log_task": "ask"} if source == "crm" else {},
             )
         )
     session.flush()
     files = {
         **default_files(),
         "overview.md": OVERVIEW,
-        "agents/daily-customer-health.md": agent_file(
-            "check",
-            "Daily customer health",
-            "Morning check across all customers for the VP Customer Success and the Head of Product.",
-            instructions=(
-                "Go through every customer and check usage, support tickets and feedback, service health and "
-                "commercial context (renewals, seats). Flag churn risks, customer-facing incidents, data-quality "
-                "problems and expansion opportunities. Combine signals across sources: a usage drop matters more "
-                "when there are unhappy tickets and a renewal is near; an error spike matters more when it hits "
-                "a customer's workflow.\n\n"
-                "Label each finding with one priority — `critical`, `high`, `medium` or `low` — and a category "
-                "such as `risk`, `incident`, `data-quality` or `opportunity`.\n\n"
-                "Readers: VP Customer Success and Head of Product."
-            ),
+        "agents/customer-success.md": agent_file(
+            "csm",
+            "Customer success manager",
+            "Daily check across all customers for the customer success team (Maya, Jonas, Priya).",
         ),
         "agents/reliability.md": agent_file(
             "check",
@@ -166,15 +162,19 @@ def seed_demo(session: Session, workspace_root: Path) -> Project:
             "Which customers are affected by errors and latency right now, and why. For the engineer on call.",
             sources=["observability", "support", "crm"],
             triggers=[{"type": "webhook"}],
-            instructions=(
-                "Look at service health per customer, recent deploys and error samples. Correlate regressions "
-                "with deploys and with support tickets. Only report what affects customers.\n\n"
-                "Label findings `critical`, `high`, `medium` or `low`."
+            goal=(
+                "No customer suffers from errors or slowness without on-call knowing which customers are hit, "
+                "since when, and the likely cause. Only what affects customers matters."
+            ),
+            approach=(
+                "1. Check service health per customer for the last days.\n"
+                "2. Correlate regressions with recent deploys and with support tickets.\n"
+                "3. Report each customer-facing problem as a finding labelled `critical`, `high`, `medium` "
+                "or `low`, with the probable cause and who should act."
             ),
         ),
         "agents/explore.md": agent_file("explore", "Explore & learn"),
         "agents/triage.md": agent_file("triage", "Critical triage"),
-        "agents/reflection.md": agent_file("reflection", "Weekly reflection"),
         "dashboards/customer-health.yaml": CUSTOMER_DASHBOARD,
         "dashboards/portfolio.yaml": PORTFOLIO_DASHBOARD,
         **CASES,

@@ -3,6 +3,11 @@
 Status: implemented, 2026-12-09 (all five steps of the suggested order). Where the
 implementation differs or simplifies, see [ASSUMPTIONS.md](ASSUMPTIONS.md).
 
+Update (same day): agents are now goal-based — a human-owned `## Goal` and a learned
+`## Approach` — every agent reflects on its own work ("dreaming", replacing the reflection
+preset below), and tool calls set to *ask* pause the run and resume it once decided. See the
+README and ARCHITECTURE for the current behavior.
+
 ## The problem with the MVP
 
 The MVP decides too much on your behalf. What a run is, how it thinks, what it outputs and how

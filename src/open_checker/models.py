@@ -62,10 +62,10 @@ class Run(Base):
     """Slug of the agent definition (``agents/<slug>.md``)."""
     agent_name: Mapped[str] = mapped_column(String(200), default="")
     trigger: Mapped[str] = mapped_column(String(32), default="manual")
-    """manual | schedule | webhook | agent | eval"""
+    """manual | schedule | webhook | agent | eval | reflect (the agent reflects on its own work)"""
     input: Mapped[str] = mapped_column(Text, default="")
     status: Mapped[str] = mapped_column(String(16), default="queued")
-    """queued | running | succeeded | failed"""
+    """queued | running | waiting (for a human to approve tool calls) | succeeded | failed"""
     model: Mapped[str] = mapped_column(String(200), default="")
     document: Mapped[str | None] = mapped_column(Text, default=None)
     data: Mapped[dict[str, Any] | None] = mapped_column(default=None)
@@ -74,6 +74,8 @@ class Run(Base):
     """Resolved panels embedded in the document: ``[{spec, frames, error}]``, in document order."""
     usage: Mapped[dict[str, Any]] = mapped_column(default=dict)
     error: Mapped[str | None] = mapped_column(Text, default=None)
+    state: Mapped[dict[str, Any] | None] = mapped_column(default=None)
+    """While ``waiting``: what is needed to resume (message history, source calls so far, usage)."""
     parent_run_id: Mapped[int | None] = mapped_column(
         ForeignKey("runs.id", ondelete="SET NULL"), default=None
     )
@@ -213,11 +215,11 @@ class Proposal(Base):
     project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"))
     path: Mapped[str] = mapped_column(String(300))
     mode: Mapped[str] = mapped_column(String(16), default="append")
-    """append (add a note to a page) | replace (new full content)"""
+    """append (add a note to a page) | replace (new full content) | delete (remove the file)"""
     content: Mapped[str] = mapped_column(Text)
     reason: Mapped[str] = mapped_column(Text, default="")
     source: Mapped[str] = mapped_column(String(32))
-    """run | chat | comment | user"""
+    """run | reflect | chat | comment | user"""
     source_ref: Mapped[str | None] = mapped_column(String(64), default=None)
     agent: Mapped[str | None] = mapped_column(String(120), default=None)
     status: Mapped[str] = mapped_column(String(16), default="pending")
@@ -283,8 +285,12 @@ class ActionRequest(Base):
     tool: Mapped[str] = mapped_column(String(200))
     args: Mapped[dict[str, Any]] = mapped_column(default=dict)
     reason: Mapped[str] = mapped_column(Text, default="")
+    tool_call_id: Mapped[str | None] = mapped_column(String(200), default=None)
+    """Set when the requesting run is paused on this call: deciding resumes the run."""
     status: Mapped[str] = mapped_column(String(16), default="pending")
     """pending | approved | rejected | failed"""
+    note: Mapped[str] = mapped_column(Text, default="")
+    """What the human said when deciding (shown to the agent)."""
     result: Mapped[dict[str, Any] | None] = mapped_column(default=None)
     """``{"value": ...}`` or ``{"error": ...}`` once executed."""
     created_at: Mapped[datetime] = mapped_column(default=utcnow)

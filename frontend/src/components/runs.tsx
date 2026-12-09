@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { api, type Finding, type RunBrief } from '../api'
 import { Button, Card, Drawer, ErrorNote, Icon, LabelChip, Modal, RunStatusBadge, Spinner } from '../ui'
+import { ActionCard } from './actions'
 import { ChatPanel } from './chat'
 import { Trace } from './trace'
 import { cx, duration, inputCls, relTime } from '../lib'
@@ -82,12 +83,15 @@ export function RunProgress({ runId, compact }: { runId: number; compact?: boole
   const run = useQuery({
     queryKey: ['run', runId],
     queryFn: () => api.run(runId),
-    refetchInterval: (q) => (q.state.data && ['succeeded', 'failed'].includes(q.state.data.status) ? false : 1000),
+    refetchInterval: (q) => {
+      const st = q.state.data?.status
+      return st === 'succeeded' || st === 'failed' ? false : st === 'waiting' ? 4000 : 1000
+    },
   })
   const status = run.data?.status
   const prev = useRef(status)
   useEffect(() => {
-    if (prev.current && prev.current !== status && (status === 'succeeded' || status === 'failed')) void qc.invalidateQueries()
+    if (prev.current && prev.current !== status && (status === 'succeeded' || status === 'failed' || status === 'waiting')) void qc.invalidateQueries()
     prev.current = status
   }, [status, qc])
   if (!run.data) return null
@@ -98,11 +102,14 @@ export function RunProgress({ runId, compact }: { runId: number; compact?: boole
       <div className="mb-3 flex items-center justify-between gap-3">
         <div className="flex items-center gap-2 text-sm font-medium">
           {active ? <Spinner /> : null}
+          {r.status === 'waiting' ? <Icon name="shield" className="size-4 text-amber-700" /> : null}
           {active
-            ? `${r.agent_name} is working — ${r.events.filter((e) => e.type === 'tool').length} data calls so far`
-            : r.status === 'failed'
-              ? 'Run failed'
-              : 'Run finished'}
+            ? `${r.agent_name} is ${r.trigger === 'reflect' ? 'reflecting on its recent work' : 'working'} — ${r.events.filter((e) => e.type === 'tool').length} data calls so far`
+            : r.status === 'waiting'
+              ? 'Paused: a tool call needs your approval'
+              : r.status === 'failed'
+                ? 'Run failed'
+                : 'Run finished'}
           <span className="text-xs font-normal text-stone-500">· {duration(r.started_at, r.finished_at)}</span>
         </div>
         <Link to={`/p/${r.project_id}/runs/${r.id}`} className="text-xs text-stone-500 hover:underline">
@@ -110,6 +117,15 @@ export function RunProgress({ runId, compact }: { runId: number; compact?: boole
         </Link>
       </div>
       {r.error ? <ErrorNote error={r.error} /> : null}
+      {r.status === 'waiting' ? (
+        <div className="mb-3 space-y-2">
+          {r.actions
+            .filter((a) => a.status === 'pending')
+            .map((a) => (
+              <ActionCard key={a.id} action={a} />
+            ))}
+        </div>
+      ) : null}
       {!compact || active ? <Trace steps={r.events.slice(-12)} live={active} /> : null}
     </Card>
   )
@@ -121,6 +137,7 @@ const TRIGGER_LABEL: Record<string, string> = {
   webhook: 'webhook',
   agent: 'handed over',
   eval: 'test',
+  reflect: 'reflection',
 }
 
 export function RunRow({ run, showAgent = true }: { run: RunBrief; showAgent?: boolean }) {

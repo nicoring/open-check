@@ -96,7 +96,7 @@ async def _execute(runtime: Runtime, eval_id: int, *, auto_apply: bool) -> None:
             overlay: dict[str, str | None] | None = None
             if proposal is not None:
                 _, after = runtime.store(project).apply_change(proposal.path, proposal.content, proposal.mode)
-                overlay = {proposal.path: after}
+                overlay = {proposal.path: None if proposal.mode == "delete" else after}
             case_paths = list(ev.cases)
         store = runtime.store(project)
         variants: list[tuple[str, dict[str, str | None] | None]] = [("current", None)]

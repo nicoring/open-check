@@ -181,14 +181,29 @@ class Limits(_Strict):
 
 
 class Policy(_Strict):
-    """What the agent may change without asking. ``auto_if_evals``: applied when evals don't regress."""
+    """What the agent may change without asking. ``auto_if_evals``: applied when evals don't regress.
 
+    The agent's goal is never changed without a human: proposals that touch it always wait for review.
+    """
+
+    approach: Autonomy = "suggest"
+    """The learned, step-by-step ``## Approach`` section of the agent's own file."""
     facts: Autonomy = "suggest"
     rules: Autonomy = "suggest"
     playbooks: Autonomy = "suggest"
     instructions: Autonomy = "suggest"
+    """Anything else in the agent's own file: notes and settings (never the goal)."""
     dashboards: Autonomy = "suggest"
     evals: Autonomy = "suggest"
+
+
+class Learning(_Strict):
+    """How the agent reflects on its own work ("dreaming")."""
+
+    reflect: str | None = None
+    """UTC cron for scheduled reflection, e.g. ``0 5 * * 1``; omit to reflect only on demand."""
+    lookback_days: int = Field(default=14, ge=1, le=90)
+    """How far back the first reflection looks; later ones look at what happened since the last."""
 
 
 class AgentDef(_Strict):
@@ -207,8 +222,14 @@ class AgentDef(_Strict):
     output: OutputSpec = Field(default_factory=OutputSpec)
     limits: Limits = Field(default_factory=Limits)
     policy: Policy = Field(default_factory=Policy)
+    learning: Learning = Field(default_factory=Learning)
     enabled: bool = True
+    goal: str = ""
+    """``## Goal``: what the person behind this agent cares about. Owned by humans."""
+    approach: str = ""
+    """``## Approach``: how the agent goes about it, step by step. Learned and improved by the agent."""
     instructions: str = ""
+    """Everything else in the body (notes, background)."""
 
     @field_validator("skills")
     @classmethod
@@ -221,25 +242,87 @@ class AgentDef(_Strict):
 
     def to_file(self) -> str:
         meta = self.model_dump(
-            mode="json", by_alias=True, exclude={"slug", "path", "instructions"}, exclude_defaults=True
+            mode="json", by_alias=True, exclude={"slug", "path", *BODY_KEYS}, exclude_defaults=True
         )
         meta = {"name": self.name, **{k: v for k, v in meta.items() if k != "name"}}
-        return join_front_matter(meta, self.instructions)
+        return join_front_matter(meta, compose_body(self.goal, self.approach, self.instructions))
 
 
-AGENT_META_KEYS = set(AgentDef.model_fields) - {"slug", "path", "instructions"}
+BODY_KEYS = ("goal", "approach", "instructions")
+AGENT_META_KEYS = set(AgentDef.model_fields) - {"slug", "path", *BODY_KEYS}
+_SECTION_RE = re.compile(r"^##[ \t]+(.+?)[ \t]*#*[ \t]*$", re.M)
+_NOTES = "## Notes"
+
+
+def split_body(body: str) -> tuple[str, str, str]:
+    """Split an agent's body into (goal, approach, the rest) by its ``## Goal`` / ``## Approach`` sections."""
+    heads = list(_SECTION_RE.finditer(body))
+    goal = approach = ""
+    rest: list[str] = [body[: heads[0].start()] if heads else body]
+    for i, m in enumerate(heads):
+        end = heads[i + 1].start() if i + 1 < len(heads) else len(body)
+        name = m.group(1).strip().lower()
+        content = body[m.end() : end].strip()
+        if name == "goal" and not goal:
+            goal = content
+        elif name == "approach" and not approach:
+            approach = content
+        elif name == "notes" and len(rest) == 1 and not rest[0].strip():
+            rest.append(content)
+        else:
+            rest.append(body[m.start() : end])
+    return goal, approach, "\n".join(r.strip("\n") for r in rest if r.strip()).strip()
+
+
+def compose_body(goal: str, approach: str, rest: str) -> str:
+    parts = []
+    if goal.strip():
+        parts.append(f"## Goal\n\n{goal.strip()}")
+    if approach.strip():
+        parts.append(f"## Approach\n\n{approach.strip()}")
+    rest = rest.strip()
+    if rest:
+        # text after the sections needs its own heading, or it would be read as part of the approach
+        needs_head = bool(parts) and not rest.startswith("## ")
+        parts.append(f"{_NOTES}\n\n{rest}" if needs_head else rest)
+    return "\n\n".join(parts)
 
 
 def parse_agent(path: str, text: str) -> AgentDef:
     meta, body = split_front_matter(text)
     if "name" not in meta:
         meta["name"] = title_of(path, body)
+    clash = set(meta) & set(BODY_KEYS)
+    if clash:
+        raise DefinitionError(f"{sorted(clash)} belong in the body as `## Goal` / `## Approach` sections")
+    goal, approach, rest = split_body(body)
     try:
         return AgentDef.model_validate(
-            {**meta, "slug": slug_of(path), "path": path, "instructions": body.strip()}
+            {
+                **meta,
+                "slug": slug_of(path),
+                "path": path,
+                "goal": goal,
+                "approach": approach,
+                "instructions": rest,
+            }
         )
     except ValidationError as e:
         raise DefinitionError(_fmt(e)) from e
+
+
+def agent_sections_changed(before: AgentDef, after: AgentDef) -> set[str]:
+    """Which parts of an agent file differ: ``goal``, ``approach`` and/or ``other``."""
+    changed = set()
+    if before.goal.strip() != after.goal.strip():
+        changed.add("goal")
+    if before.approach.strip() != after.approach.strip():
+        changed.add("approach")
+    rest_b = before.model_dump(exclude={"goal", "approach"})
+    rest_a = after.model_dump(exclude={"goal", "approach"})
+    if rest_b != rest_a:
+        changed.add("other")
+    return changed
 
 
 # --------------------------------------------------------------------------- rules

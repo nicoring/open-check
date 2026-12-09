@@ -10,9 +10,11 @@ most like you to confirm or overrule. (The MVP's assumptions are in git history.
    dashboards, saved queries and test cases are text files under `data/projects/<slug>/`, kind by
    folder. You can read, grep or put them in git outside the app. The app versions every change
    it makes; edits made directly on disk are picked up but have no revision.
-2. **⚑ An agent is one markdown file**: YAML front matter for settings, the body is its
-   instructions. Presets (check, explore, analyst, triage, reflection, blank) only fill in the
-   starting file — there is no "mode" in code any more. The code describes what tools *do*
+2. **⚑ An agent is one markdown file**: YAML front matter for settings; the body has a `## Goal`
+   (what the person behind it cares about, human-owned), a `## Approach` (numbered steps the agent
+   learns and improves) and optional notes. Files without these sections still work (the whole
+   body is notes). Presets (customer success manager, check, explore, analyst, triage, blank)
+   only fill in the starting file — there is no "mode" in code. The code describes what tools *do*
    (`MECHANICS`); what an agent should *do* is always in files.
 3. **⚑ Output is a markdown document with embedded panels**, plus optional findings and optional
    schema-checked data. Findings are opt-in per agent. Labels on findings are free text; only the
@@ -28,14 +30,26 @@ most like you to confirm or overrule. (The MVP's assumptions are in git history.
 
 ## Control and evolution
 
-6. **⚑ Per-agent autonomy per kind of file** — `suggest` (default for everything), `auto_if_evals`,
-   `auto`. An agent can only auto-apply changes to its *own* definition, never another agent's.
-   With `auto_if_evals`, a change is applied only when test cases cover it and none regresses;
-   otherwise it waits in Review with the reason.
-7. **⚑ Tool policies per source tool** — `allow` / `ask` / `block`. *Ask* creates an approval
-   request and the agent is told the call is pending; approving it executes the call later, but
-   the result is not fed back into the run that asked (it is shown on the request). Blocked tools
-   are invisible to agents.
+6. **⚑ Per-agent autonomy per kind of change** — `suggest` (the default), `auto_if_evals`, `auto`,
+   for its approach, facts, rules, playbooks, its other settings, dashboards and tests. The task
+   presets (customer success, check) start with `approach: auto_if_evals`: the approach evolves on
+   its own as long as the agent's tests still pass. An agent can only auto-apply changes to its
+   *own* definition, never another agent's. **Never automatic, whatever the policy:** changes to the
+   goal, removing a file, and an agent widening its own policy. With `auto_if_evals`, a change is
+   applied only when test cases cover it and none regresses; otherwise it waits in Review with the
+   reason.
+7. **⚑ Tool policies per source tool** — `allow` / `ask` / `block`. *Ask* in a run **pauses the run**
+   (state in the DB, survives restarts); when every request of the pause is decided, the run
+   continues and the agent gets the result or "rejected" with your note. There is no timeout: a
+   waiting run waits until someone decides (rejecting is how you cancel it). In conversations the
+   call is queued and executes on approval, without feeding back into the conversation. Blocked
+   tools are invisible to agents.
+7b. **⚑ Reflection ("dreaming") is per agent**, on demand or on a cron (`learning.reflect`; the task
+   presets reflect Mondays 05:00 UTC). It sees a digest of what happened since its last
+   reflection and may change its approach, propose facts and rules, and propose removing rules that
+   only apply to it (folded into the approach). It has no source access while reflecting and
+   writes no findings. The cross-agent "reflection" preset of the previous version is gone:
+   every agent reflects on its own work. Usage limits apply per reflection like a run.
 8. **Proposals are validated before they are queued** (a broken agent file or dashboard can't be
    proposed). YAML files are always replaced as a whole; markdown can be appended to.
 9. **Chained agents** run after another agent's successful run, optionally only when it reported
@@ -73,9 +87,15 @@ most like you to confirm or overrule. (The MVP's assumptions are in git history.
     agent. Code mode: 60 s per execution, one snippet at a time per run.
 18. **Execution is in-process** (asyncio + APScheduler cron in UTC; the scheduler re-reads agent
     files every 5 minutes and after every change through the app). Runs in flight when the server
-    stops are marked failed on restart. An agent can't run twice at once (HTTP 409).
-19. **⚑ No migrations.** The schema changed completely from the MVP. Delete `data/open_checker.db`
-    (and `data/wikis/`) from an MVP install; tables are created on startup.
+    stops are marked failed on restart; runs *waiting* for approval keep waiting (and resume on
+    start if everything was already decided). An agent can't run twice at once (HTTP 409); a
+    waiting run doesn't block a new one.
+19. **⚑ No migrations, only additive columns.** On startup, missing tables are created and new
+    columns that are nullable or have a default are added to existing tables (that's how the
+    pause/resume fields arrive in an existing database). Anything else needs a fresh database:
+    delete `data/open_checker.db` (and `data/wikis/` from an MVP install). Existing agent files
+    keep working without `## Goal` / `## Approach`; reload the demo (delete `data/`, then
+    `open-checker seed-demo`) to see the goal-based Customer success manager.
 20. **Secrets**: connector configs are stored in plain text in SQLite; use `${ENV_VAR}`
     placeholders. MCP stdio commands run with the server's permissions.
 21. **Single user, no auth.** Anyone who can reach the port can do everything. Authors in the
@@ -97,4 +117,5 @@ most like you to confirm or overrule. (The MVP's assumptions are in git history.
 
 26. Node.js was installed into `~/.local/node` on the build machine (no system changes, not added
     to your shell profile); the Makefile adds it to `PATH`. Use your own Node ≥ 22 if you prefer.
-27. Nothing from the redesign is committed yet — the working tree is left for you to review.
+27. The goal / approach / reflection / pause-and-resume round is not committed yet — the working
+    tree is left for you to review.

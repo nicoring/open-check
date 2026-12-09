@@ -72,7 +72,9 @@ def run_brief(s: Session, run: Run) -> RunBrief:
 
 
 def latest_run(s: Session, project_id: int, agent: str, *, succeeded: bool = True) -> Run | None:
-    q = select(Run).where(Run.project_id == project_id, Run.agent == agent, Run.trigger != "eval")
+    q = select(Run).where(
+        Run.project_id == project_id, Run.agent == agent, Run.trigger.not_in(("eval", "reflect"))
+    )
     if succeeded:
         q = q.where(Run.status == "succeeded")
     return s.scalars(q.order_by(Run.created_at.desc(), Run.id.desc()).limit(1)).first()
@@ -87,9 +89,17 @@ def agent_out(
         effective_model=state.runtime.model_for(a),
     )
     out.next_run_at = state.scheduler.next_run(project.id, a.slug)
+    out.next_reflection_at = state.scheduler.next_run(project.id, a.slug, reflect=True)
     if with_last:
         last = latest_run(s, project.id, a.slug, succeeded=False)
         out.last_run = run_brief(s, last) if last else None
+        refl = s.scalars(
+            select(Run)
+            .where(Run.project_id == project.id, Run.agent == a.slug, Run.trigger == "reflect")
+            .order_by(Run.created_at.desc(), Run.id.desc())
+            .limit(1)
+        ).first()
+        out.last_reflection = run_brief(s, refl) if refl else None
     cases, _ = state.store(project).eval_cases(a.slug)
     out.eval_cases = len(cases)
     return out

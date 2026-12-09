@@ -320,8 +320,10 @@ class Store:
     # ------------------------------------------------------------------ proposals
 
     def apply_change(self, path: str, content: str, mode: str) -> tuple[str | None, str]:
-        """Return (current content, content after the change)."""
+        """Return (current content, content after the change); after a delete it is ``""``."""
         current = self.read(path)
+        if mode == "delete":
+            return current, ""
         if mode == "replace":
             return current, content.rstrip("\n") + "\n"
         if current is None:
@@ -344,8 +346,13 @@ class Store:
         rel = normalize_path(path)
         if mode == "append" and not rel.endswith(".md"):
             mode = "replace"  # YAML definitions are always replaced as a whole
-        _, after = self.apply_change(rel, content, mode)
-        validate_file(rel, after)  # never queue a change that would break the file
+        current, after = self.apply_change(rel, content, mode)
+        if mode == "delete":
+            if current is None:
+                raise InvalidPath(f"{rel} does not exist")
+            content = ""
+        else:
+            validate_file(rel, after)  # never queue a change that would break the file
         proposal = Proposal(
             project_id=self.project.id,
             path=rel,
@@ -371,18 +378,20 @@ class Store:
     ) -> Revision:
         if proposal.status != "pending":
             raise ValueError(f"Proposal {proposal.id} is already {proposal.status}")
-        if edited_content is not None:
+        if edited_content is not None and proposal.mode != "delete":
             proposal.content = edited_content.strip() if proposal.mode == "append" else edited_content
-        _, new = self.apply_change(proposal.path, proposal.content, proposal.mode)
-        rev = self.write(
-            session,
-            proposal.path,
-            new,
-            author=author
-            or ("user" if edited_content is not None else f"agent:{proposal.agent or 'unknown'}"),
-            reason=proposal.reason,
-            proposal_id=proposal.id,
-        )
+        who = author or ("user" if edited_content is not None else f"agent:{proposal.agent or 'unknown'}")
+        if proposal.mode == "delete":
+            deleted = self.delete(session, proposal.path, author=who, reason=proposal.reason)
+            if deleted is None:
+                raise ValueError(f"{proposal.path} no longer exists")
+            deleted.proposal_id = proposal.id
+            rev = deleted
+        else:
+            _, new = self.apply_change(proposal.path, proposal.content, proposal.mode)
+            rev = self.write(
+                session, proposal.path, new, author=who, reason=proposal.reason, proposal_id=proposal.id
+            )
         proposal.status = "accepted"
         proposal.resolution = resolution
         proposal.resolved_at = utcnow()

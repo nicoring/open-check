@@ -11,8 +11,8 @@ combine, and that the AI can improve under your control:
  Sources (MCP / REST)  ──►  queries ──► panels ──► dashboards        (Grafana-style, with variables)
         │                        ▲
         ▼                        │ embed
- Agents (instructions + skills + rules + tools + triggers + policy) ──► documents, findings, data
-        ▲        │ propose changes                       │
+ Agents (goal + learned approach + skills + rules + tools + triggers + policy) ──► documents, findings, data
+        ▲        │ propose changes · reflect             │
         │        ▼                                        ▼
  Workspace files (facts, playbooks, rules, agents,   comments · corrections · feedback
  dashboards, queries, test cases) ◄── review / tests (eval replay) ── your decision
@@ -41,21 +41,28 @@ that only show up when sources are combined):
 1. **Dashboards → Customer health** — pick a customer; panels query the CRM, warehouse,
    analytics, support and observability, one of them with Python across sources. Edit a panel
    or add one: the query editor previews results live.
-2. **Agents → Daily customer health → Run now** — the agent writes a document with embedded
-   panels and tracked findings (new / ongoing / resolved). A *Critical triage* agent is chained
-   after it and starts automatically because there is a critical finding.
+2. **Agents → Customer success manager** — its **Goal & approach** tab shows what it is for
+   (your goal: what matters, in which order, what good looks like) and how it goes about it (a
+   numbered approach it improves over time). **Run now**: it pulls all sources, finds the
+   renewal risk and **pauses** to ask before creating a follow-up task in the CRM (the CRM's
+   `log_task` is set to *ask*). Approve or reject it, with a note: the run continues with the
+   result or your answer, then writes a document with embedded panels and tracked findings
+   (new / ongoing / resolved). A *Critical triage* agent is chained after it.
 3. On the run, **select any sentence** and comment: ask a question, or correct the agent.
    Corrections make the agent propose a rule, fact or playbook change.
-4. Mark the Everfield tracking-gap finding **not useful** with a reason. In **Review**, click
-   **Run tests** on the proposed rule: the change is replayed against the saved test cases and
-   flags that it breaks the two tests expecting that finding — which is the point. Accept it
-   anyway (and update those tests), run the agent again: Everfield is now a known issue.
+4. Mark the Everfield tracking-gap finding **not useful** with a reason. Then click **Reflect
+   now**: the agent reads its recent runs, your feedback and corrections, approvals and test
+   results, and rewrites its approach to take them into account. Its approach policy is *apply if
+   tests pass*, and here the test case that expects an Everfield finding fails with the change,
+   so it waits in **Review** with "1 regression" — which is the point. Accept it anyway (and update
+   that test), and the next run treats Everfield as known.
 5. On a good run, **Save as test** — its recorded source data plus your expectations become a
    regression test for every future change.
-6. **Agents → Configure** — instructions, skills (playbooks), sources, tool groups, triggers
-   (cron, webhook, after another agent), output (findings, JSON schema), model, limits, and per
-   kind of change whether the agent may apply it itself, only if its tests pass, or never.
-7. **Sources → Permissions** — per tool: allow, ask (each call waits for approval), or block.
+6. **Agents → Configure** — goal, approach, notes, skills (playbooks), sources, tool groups,
+   triggers (cron, webhook, after another agent), reflection schedule, output (findings, JSON
+   schema), model, limits, and per kind of change whether the agent may apply it itself, only if
+   its tests pass, or never.
+7. **Sources → Permissions** — per tool: allow, ask (the run pauses until you approve), or block.
 
 ### Development
 
@@ -76,14 +83,15 @@ CLI: `open-checker seed-demo`, `open-checker run <project-slug> <agent-slug> [--
 | **Query** | `{source, tool, args}`, `{code}` (Python in the sandbox, sources importable as modules) or `{ref}` to a saved query. Any JSON result becomes **data frames**. `${var}` interpolation. | inline, or `queries/*.yaml` |
 | **Panel** | A query (or inline data) plus a visualization — `timeseries`, `bar`, `stat`, `table`, `status`, `text` — and options (unit, decimals, scale, fields, series_by, thresholds, highlight_from, …). | in dashboards and documents |
 | **Dashboard** | Variables (from a query or a list) and panels on a grid. People and agents run them. | `dashboards/*.yaml` |
-| **Agent** | Front matter (sources, skills, tools, model, triggers, output, limits, policy) and a markdown body: its instructions. | `agents/<slug>.md` |
+| **Agent** | Front matter (sources, skills, tools, model, triggers, output, limits, policy, learning) and a markdown body: `## Goal` (what you care about — only people change it), `## Approach` (how it goes about it, step by step — learned and improved by the agent) and optional notes. | `agents/<slug>.md` |
 | **Playbook** | How to do something. Agents load the ones listed as skills and can read the rest. | `playbooks/*.md` |
 | **Rule** | A short binding instruction, optionally for some agents (`applies_to`) and with `expires`. | `rules/*.md` |
 | **Fact** | What is true about your product, customers and systems. | any other `.md` |
 | **Test case** | Input, a recorded snapshot of source data, and expectations (finding / no_finding / mentions / not_mentions / max_tool_calls / judge). | `evals/<agent>/*.yaml` |
 | **Run** | One execution: a markdown **document** with embedded panels, optional **findings** (stable keys, tracked across runs) and optional **data** matching a JSON schema; a trace, usage and a snapshot of every source call. | DB |
 | **Comment** | Question, correction or note on a run, a selected passage, a finding or a file. Questions and corrections are answered by the agent in a conversation. | DB |
-| **Proposal** | An agent's change to a workspace file, validated before it is queued; with diff and test results. | DB |
+| **Proposal** | An agent's change to a workspace file (append, replace or delete), validated before it is queued; with diff and test results. | DB |
+| **Approval** | A source tool call an agent wants to make on a tool set to *ask*. Its run pauses (state saved in the DB, survives restarts) and continues once you approve or reject, with your note. | DB |
 
 Every workspace file is plain text on disk (`data/projects/<slug>/`), versioned on every change
 (diff and undo in the UI), and validated before it is written.
@@ -94,8 +102,18 @@ Every workspace file is plain text on disk (`data/projects/<slug>/`), versioned 
   default when `ANTHROPIC_API_KEY` is set, `openai:…`, `google-gla:…`, local models, …),
   configurable per agent.
 * **Behavior comes from files, capabilities from code.** The code only describes the tools; what
-  an agent does, how it writes and what it must not do comes from its instructions, skills,
-  rules and facts — all editable, all proposable by agents.
+  an agent does, how it writes and what it must not do comes from its goal, approach, skills,
+  rules and facts — all editable, all proposable by agents (except the goal, which an agent can
+  propose to change but never apply).
+* **Goal-based, with a learned approach.** The goal says what the person behind the agent cares
+  about; the approach is the step-by-step way the agent works towards it. The agent improves its
+  approach with `update_approach` — during a run, or when it **reflects**.
+* **Reflection ("dreaming")**: on demand or on its own schedule (`learning.reflect`, a cron in
+  UTC), an agent reviews everything since its last reflection — its runs, failed steps, findings
+  with your ratings, comments and corrections, approval decisions, changes accepted or rejected,
+  test results — and improves its approach, folds rules that only apply to it into the approach
+  (proposing to remove them), and proposes durable facts. It has no source access while
+  reflecting.
 * **Tool groups**, enabled per agent: `sources` (call tools), `code` (Python in a
   [Monty](https://github.com/pydantic/monty) sandbox, no filesystem or network, sources as
   modules), `knowledge` (search, read, propose changes), `dashboards` (run dashboards and saved
@@ -104,9 +122,11 @@ Every workspace file is plain text on disk (`data/projects/<slug>/`), versioned 
 * **Triggers**: cron schedules (UTC), webhooks (`POST /api/hooks/<project>/<agent>?token=…`, the
   body becomes the input) and other agents (optionally only when they report a finding with a
   given label).
-* **Control**: per agent and kind of file, a change is `suggest` (you review it),
-  `auto_if_evals` (applied if no test case regresses) or `auto`. Source tools set to *ask* turn
-  into approval requests.
+* **Control**: per agent and kind of change (its approach, facts, rules, playbooks, its other
+  settings, dashboards, tests), a change is `suggest` (you review it), `auto_if_evals` (applied if
+  no test case regresses) or `auto`. Goal changes, file removals and an agent widening its own
+  permissions always wait for you. Source tools set to *ask* pause the run until you decide
+  (in conversations, the call is queued and runs when approved).
 * **Tests replay recorded data.** Every run records the source calls it made. A test case replays
   that snapshot with "today" pinned to its date, so the same input gives comparable results
   across versions of instructions, rules and knowledge. A proposed change is evaluated by running

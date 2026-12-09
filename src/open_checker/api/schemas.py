@@ -191,10 +191,15 @@ class AgentOut(BaseModel):
     output: dict[str, Any]
     limits: dict[str, Any]
     policy: dict[str, str]
+    learning: dict[str, Any]
     enabled: bool
+    goal: str
+    approach: str
     instructions: str
     next_run_at: datetime | None = None
+    next_reflection_at: datetime | None = None
     last_run: RunBrief | None = None
+    last_reflection: RunBrief | None = None
     eval_cases: int = 0
 
 
@@ -288,10 +293,33 @@ class ActionOut(ORM):
     tool: str
     args: dict[str, Any]
     reason: str
+    tool_call_id: str | None
+    """Set when the run is paused on this call and resumes once it is decided."""
     status: str
+    note: str
     result: dict[str, Any] | None
     created_at: datetime
     resolved_at: datetime | None
+
+
+class ActionDecision(BaseModel):
+    note: str = ""
+
+
+class ApproachChange(BaseModel):
+    revision_id: int
+    created_at: datetime
+    author: str
+    reason: str
+    proposal_id: int | None
+    before: str
+    after: str
+
+
+class LearningOut(BaseModel):
+    approach_history: list[ApproachChange]
+    reflections: list[RunBrief]
+    pending: list[ProposalOut]
 
 
 class RunDetail(RunBrief):
