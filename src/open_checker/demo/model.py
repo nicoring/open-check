@@ -1040,6 +1040,123 @@ def _generic(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     )
 
 
+HN_ENDPOINTS = [
+    {
+        "name": "top_stories",
+        "method": "GET",
+        "path": "/topstories.json",
+        "description": "IDs of the current top stories (up to 500), best first",
+    },
+    {
+        "name": "best_stories",
+        "method": "GET",
+        "path": "/beststories.json",
+        "description": "IDs of the best recent stories",
+    },
+    {
+        "name": "item",
+        "method": "GET",
+        "path": "/item/{id}.json",
+        "description": "One story or comment: title, url, score, by, time, descendants (comment count), kids",
+        "params": {"id": {"type": "integer", "description": "Item id", "required": True}},
+    },
+]
+
+HN_GOAL = """\
+I want to keep up with what the tech community is excited about without reading Hacker News all day.
+
+1. The trends: which topics come up again and again in today's top stories, and how strongly.
+2. The few articles really worth my time: high score *and* lively discussion, or unusually original.
+3. Short and skimmable: a reader should get it in two minutes."""
+
+HN_APPROACH = """\
+1. Fetch the top 60 story IDs with `hackernews.top_stories`, then the stories themselves with
+   `hackernews.item`, in parallel (code mode).
+2. Keep stories (type 'story') with a title; note score, comments (`descendants`), age and domain.
+3. Group titles into 3–6 topics (e.g. AI, programming languages, security, startups, hardware) and
+   rank topics by story count and total score.
+4. Pick 3–5 especially interesting articles: high score with many comments, or a surprising/original
+   topic. Say in one line why each is worth reading and link it.
+5. Write a short digest: a trends table (panel) and the picks, with links to the article and the
+   discussion (https://news.ycombinator.com/item?id=<id>)."""
+
+
+def _builder(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    """Scripted setup assistant: knows how to set up the Hacker News example, nothing else."""
+    text = _user_text(messages).lower()
+    returns = _tool_returns(messages)
+    if not re.search(r"hacker ?news|\bhn\b", text):
+        return ModelResponse(
+            parts=[
+                TextPart(
+                    "I'm the offline demo model, so I can only set up one example: try *\"an agent that uses the "
+                    'Hacker News API to summarize the latest trends and share especially interesting articles"*. '
+                    "For anything else, add a model provider under **Models & keys** and ask me again."
+                )
+            ],
+            model_name="demo",
+        )
+    done = {
+        r.tool_name
+        for m in messages
+        if isinstance(m, ModelRequest)
+        for r in m.parts
+        if isinstance(r, ToolReturnPart)
+    }
+    if "save_source" not in done and "hackernews` (" not in (info.instructions or ""):
+        call = ToolCallPart(
+            "save_source",
+            {
+                "name": "hackernews",
+                "description": "Hacker News public API (no key): top stories, items",
+                "kind": "http",
+                "base_url": "https://hacker-news.firebaseio.com/v0",
+                "endpoints": HN_ENDPOINTS,
+            },
+        )
+        return ModelResponse(
+            parts=[TextPart("Setting up the Hacker News API as a source."), call], model_name="demo"
+        )
+    if "try_source" not in done:
+        return ModelResponse(
+            parts=[ToolCallPart("try_source", {"source": "hackernews", "tool": "top_stories"})],
+            model_name="demo",
+        )
+    if "save_agent" not in done:
+        last = returns[-1].content if returns else ""
+        ok = isinstance(last, str) and re.match(r"\s*\[\s*\d", last) is not None
+        note = "The API answers." if ok else f"Note: trying the API returned: {str(last)[:200]}"
+        call = ToolCallPart(
+            "save_agent",
+            {
+                "slug": "hn-trends",
+                "name": "Hacker News trends",
+                "description": "Daily digest of what's trending on Hacker News, with the articles worth reading.",
+                "goal": HN_GOAL,
+                "approach": HN_APPROACH,
+                "sources": ["hackernews"],
+                "schedule": "0 7 * * *",
+                "findings": False,
+                "code": True,
+                "reason": "New agent: a daily Hacker News trend digest, as asked.",
+            },
+        )
+        return ModelResponse(parts=[TextPart(note), call], model_name="demo")
+    return ModelResponse(
+        parts=[
+            TextPart(
+                "Done:\n\n- **Source `hackernews`**: the public Hacker News API (top stories, best stories, "
+                'items), tried and working.\n- **Agent draft "Hacker News trends"**: its goal is what you '
+                "care about (trends, the few articles worth reading, short), its approach is 5 steps, and it "
+                "runs daily at 07:00 UTC.\n\nAccept the draft above, then press **Run now** on the agent. "
+                "Writing the digest needs a real model (the offline demo model can't read arbitrary data): "
+                "add one under **Models & keys**."
+            )
+        ],
+        model_name="demo",
+    )
+
+
 _RUNS = {"check": _check, "csm": _csm, "explore": _explore, "triage": _triage, "reflect": _reflect}
 
 
@@ -1047,6 +1164,8 @@ def demo_model(preset: str) -> FunctionModel:
     """A scripted model for the given agent preset; conversations (text output) always use the chat logic."""
 
     def fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if preset == "builder":
+            return _builder(messages, info)
         if not info.output_tools:
             return _chat(messages, info)
         return _RUNS.get(preset, _generic)(messages, info)

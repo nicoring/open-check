@@ -21,11 +21,15 @@ export function ChatPanel({
   anchor,
   suggestions = [],
   onCreated,
+  intro,
+  placeholder,
 }: {
   conversationId: number | null
   anchor: ChatAnchor
   suggestions?: string[]
   onCreated?: (c: ConversationDetail) => void
+  intro?: string
+  placeholder?: string
 }) {
   const qc = useQueryClient()
   const [cid, setCid] = useState<number | null>(conversationId)
@@ -69,7 +73,9 @@ export function ChatPanel({
     bottom.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
   }, [messages.length, lastStatus])
   useEffect(() => {
-    if (lastStatus === 'done') void qc.invalidateQueries({ queryKey: ['proposals'] })
+    if (lastStatus === 'done') {
+      for (const key of ['proposals', 'connectors', 'agents']) void qc.invalidateQueries({ queryKey: [key] })
+    }
   }, [lastStatus, qc])
 
   function submit(text: string) {
@@ -87,7 +93,7 @@ export function ChatPanel({
               <Icon name="chat" className="size-5" />
             </div>
             <p className="text-sm text-stone-600">
-              Ask the agent to dig deeper. It can query the sources it has access to, and when you correct it, it proposes what to remember.
+              {intro ?? 'Ask the agent to dig deeper. It can query the sources it has access to, and when you correct it, it proposes what to remember.'}
             </p>
             {suggestions.length ? (
               <div className="mt-4 flex flex-col items-center gap-2">
@@ -130,7 +136,7 @@ export function ChatPanel({
           <textarea
             className="block max-h-40 min-h-[42px] w-full resize-none rounded-lg border border-stone-300 px-3 py-2.5 text-sm focus:border-sky-600 focus:ring-2 focus:ring-sky-600/20 focus:outline-none"
             rows={1}
-            placeholder={busy ? 'The agent is working…' : 'Ask a question or share context…'}
+            placeholder={busy ? 'The agent is working…' : (placeholder ?? 'Ask a question or share context…')}
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
             onKeyDown={(e) => {
@@ -144,7 +150,7 @@ export function ChatPanel({
         </form>
         {cid !== null ? (
           <div className="mt-1.5 text-right text-xs text-stone-400">
-            <Link className="hover:underline" to={`/p/${anchor.projectId}/ask/${cid}`}>
+            <Link className="hover:underline" to={`/p/${anchor.projectId}/${anchor.agent === 'builder' ? 'build' : 'ask'}/${cid}`}>
               Open as full page
             </Link>
           </div>
@@ -165,7 +171,7 @@ function Message({ m }: { m: ChatMessage }) {
   if (m.status === 'pending')
     return (
       <div className="flex items-center gap-2 text-sm text-stone-500">
-        <Spinner className="size-3.5" /> Investigating…
+        <Spinner className="size-3.5" /> Working on it…
       </div>
     )
   return (

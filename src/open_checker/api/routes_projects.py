@@ -45,19 +45,12 @@ def _slugify(name: str) -> str:
 
 @router.get("/system", response_model=SystemOut)
 def system(state: StateDep) -> SystemOut:
-    model = state.settings.resolve_default_model()
+    model = state.runtime.models.default_model()
     return SystemOut(
         default_model=model,
         demo_mode=model == DEMO_MODEL,
         scheduler_enabled=state.settings.scheduler_enabled,
-        model_suggestions=[
-            "anthropic:claude-opus-5-5",
-            "anthropic:claude-sonnet-5-5",
-            "anthropic:claude-haiku-5-5",
-            "openai:gpt-5",
-            "google-gla:gemini-2.5-pro",
-            DEMO_MODEL,
-        ],
+        model_suggestions=state.runtime.models.suggestions(),
     )
 
 

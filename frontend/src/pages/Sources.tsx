@@ -1,3 +1,4 @@
+import { useNavigate } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
 import { api, type Connector, type ConnectorKind, type ConnectorTest, type ToolPolicy } from '../api'
@@ -23,6 +24,7 @@ const HTTP_TEMPLATE = JSON.stringify(
 
 export function SourcesPage() {
   const pid = useProjectId()
+  const nav = useNavigate()
   const connectors = useQuery({ queryKey: ['connectors', pid], queryFn: () => api.connectors(pid) })
   const [adding, setAdding] = useState(false)
   return (
@@ -31,9 +33,14 @@ export function SourcesPage() {
         title="Sources"
         subtitle="The systems agents can look at. Anything with an MCP server or a REST API works — agents see each source as a module of functions."
         actions={
-          <Button variant="primary" icon="plus" onClick={() => setAdding(true)}>
-            Add source
-          </Button>
+          <>
+            <Button icon="sparkle" onClick={() => nav(`/p/${pid}/build`)}>
+              Set up with AI
+            </Button>
+            <Button variant="primary" icon="plus" onClick={() => setAdding(true)}>
+              Add source
+            </Button>
+          </>
         }
       />
       {connectors.isLoading ? (

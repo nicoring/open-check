@@ -52,7 +52,7 @@ def llm(monkeypatch: pytest.MonkeyPatch) -> None:
     SEEN.clear()
     SCRIPTS.clear()
 
-    def resolve(model: str, agent: Any, *, reflect: bool = False) -> FunctionModel:
+    def resolve(model: str, agent: Any, *, reflect: bool = False, **_: Any) -> FunctionModel:
         def fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             SEEN.append(info)
             return SCRIPTS[f"reflect:{agent.slug}" if reflect else agent.slug](messages, info)
@@ -481,3 +481,54 @@ async def test_chat_uses_text_output(rt: tuple[Runtime, Project, Store]) -> None
         assert reply.status == "done"
         assert "recent_feedback" in reply.content and "propose_change" in reply.content
     assert "## Conversation" in (SEEN[0].instructions or "")
+
+
+async def test_agents_save_and_reuse_code_snippets(rt: tuple[Runtime, Project, Store]) -> None:
+    runtime, project, store = rt
+    code = "import crm\naccounts = await crm.list_accounts()\n[a['id'] for a in accounts][:limit]"
+
+    def explore(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        returns = _returns(messages)
+        if "## Saved snippets" not in (info.instructions or ""):
+            if not returns:
+                return ModelResponse(parts=[ToolCallPart("run_code", {"code": "limit = 3\n" + code})])
+            if returns[0].tool_name == "run_code":
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            "save_snippet",
+                            {
+                                "name": "Account IDs",
+                                "code": code,
+                                "description": "the first `limit` account ids",
+                                "params": ["limit"],
+                            },
+                        )
+                    ]
+                )
+            return _final(info, document="# saved")
+        if not returns:
+            return ModelResponse(
+                parts=[ToolCallPart("run_snippet", {"name": "account-ids", "params": {"limit": 2}})]
+            )
+        return _final(info, document=f"# reused\n{returns[0].content}")
+
+    SCRIPTS["explore"] = explore
+    first = runtime.start_run(project.id, "explore")
+    await runtime.wait_idle()
+    saved = store.saved_query("account-ids")
+    assert saved.params == ["limit"] and saved.query.code and "crm.list_accounts" in saved.query.code
+    with runtime.db.session() as s:
+        p = s.scalars(select(Proposal).where(Proposal.path == "queries/account-ids.yaml")).one()
+        assert p.status == "accepted"  # snippets are the agent's working memory: applied by default
+        first_run = s.get(Run, first)
+        assert first_run is not None and first_run.status == "succeeded"
+
+    second = runtime.start_run(project.id, "explore")
+    await runtime.wait_idle()
+    assert "- account-ids(limit): the first `limit` account ids" in (SEEN[-2].instructions or "")
+    with runtime.db.session() as s:
+        run = s.get(Run, second)
+        assert run is not None
+        assert run.status == "succeeded", run.error
+        assert run.document == '# reused\nresult:\n["brightline", "copperleaf"]'

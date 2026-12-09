@@ -179,9 +179,9 @@ class CodeSandbox:
             raise CodeError(str(e), out.output) from e
         return value, out.output
 
-    async def run(self, code: str) -> str:
+    async def run(self, code: str, label: str = "Run analysis code") -> str:
         """Execute ``code`` and return a textual result for the model."""
-        with self._recorder.timed("code", "Run analysis code", code=code) as res:
+        with self._recorder.timed("code", label, code=code) as res:
             try:
                 value, stdout = await self.evaluate(code)
             except CodeError as e:

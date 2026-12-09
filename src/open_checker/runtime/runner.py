@@ -23,6 +23,7 @@ from ..connectors.registry import ApprovalRequired, ConnectorSet
 from ..db import Database, utcnow
 from ..knowledge.defs import AgentDef, DefinitionError, agent_sections_changed, kind_of, parse_agent
 from ..knowledge.store import Store
+from ..llm import ModelRegistry
 from ..models import (
     ActionRequest,
     ChatMessage,
@@ -40,6 +41,8 @@ from ..models import (
 from .agent import AgentDeps, build_agent, build_instructions, resolve_panels
 from .codemode import CodeSandbox
 from .queries import QueryContext, QueryError
+from .setup import BUILDER, builder_agent, describe_setup
+from .setup import INSTRUCTIONS as SETUP_INSTRUCTIONS
 from .trace import Recorder, Step
 
 log = logging.getLogger(__name__)
@@ -56,7 +59,7 @@ POLICY_FIELD = {
     "playbook": "playbooks",
     "agent": "instructions",
     "dashboard": "dashboards",
-    "query": "dashboards",
+    "query": "snippets",
     "eval": "evals",
 }
 
@@ -100,6 +103,7 @@ class Runtime:
     def __init__(self, db: Database, settings: Settings, *, today: Callable[[], date] = date.today) -> None:
         self.db = db
         self.settings = settings
+        self.models = ModelRegistry(db, settings)
         self.today = today
         self._pool: AsyncMonty | None = None
         self._stack = AsyncExitStack()
@@ -187,7 +191,7 @@ class Runtime:
         return Store(self.settings.workspace_root, project)
 
     def model_for(self, agent: AgentDef | None) -> str:
-        return (agent.model if agent and agent.model else None) or self.settings.resolve_default_model()
+        return (agent.model if agent and agent.model else None) or self.models.default_model()
 
     def connector_rows(
         self, s: Session, project_id: int, sources: list[str] | None = None
@@ -417,7 +421,7 @@ class Runtime:
                 if sandbox_cm is not None:
                     deps.sandbox = await sandbox_cm.__aenter__()
                 instructions = build_instructions(deps, context=job.context)
-                pa = build_agent(job.model, agent, reflect=job.reflect)
+                pa = build_agent(job.model, agent, reflect=job.reflect, models=self.models)
                 if resume is None:
                     recorder.note(
                         "Reflecting on recent work" if job.reflect else "Agent started",
@@ -1028,6 +1032,8 @@ class Runtime:
     # ------------------------------------------------------------------ conversations
 
     def chat_agent_for(self, project: Project, preferred: str | None) -> str:
+        if preferred == BUILDER:
+            return BUILDER
         store = self.store(project)
         for slug in (preferred, CHAT_AGENT):
             if not slug:
@@ -1102,9 +1108,14 @@ class Runtime:
                 project = s.get(Project, conv.project_id)
                 assert project is not None
                 store = self.store(project)
-                agent = store.agent(conv.agent)
-                rows = self.connector_rows(s, project.id, agent.sources)
-                context = self._chat_context(s, conv)
+                if conv.agent == BUILDER:
+                    agent = builder_agent()
+                    rows = []
+                    context = SETUP_INSTRUCTIONS + "\n\n" + describe_setup(s, project.id, store)
+                else:
+                    agent = store.agent(conv.agent)
+                    rows = self.connector_rows(s, project.id, agent.sources)
+                    context = self._chat_context(s, conv)
                 history = ModelMessagesTypeAdapter.validate_python(conv.history or [])
                 s.expunge(project)
             model = self.model_for(agent)
@@ -1132,7 +1143,7 @@ class Runtime:
                     on_approval=lambda req: self._approve_async(deps, req),
                 ) as sandbox:
                     deps.sandbox = sandbox if "code" in agent.tools else None
-                    pa = build_agent(model, agent, chat=True)
+                    pa = build_agent(model, agent, chat=True, models=self.models)
                     result = await pa.run(
                         content,
                         deps=deps,

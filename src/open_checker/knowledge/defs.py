@@ -142,7 +142,7 @@ class PanelSpec(_Strict):
 
 # --------------------------------------------------------------------------- agents
 
-ToolGroup = Literal["sources", "code", "knowledge", "dashboards", "workspace", "agents"]
+ToolGroup = Literal["sources", "code", "knowledge", "dashboards", "workspace", "agents", "setup"]
 ALL_TOOL_GROUPS: tuple[ToolGroup, ...] = ("sources", "code", "knowledge", "dashboards", "workspace", "agents")
 DEFAULT_TOOLS: tuple[ToolGroup, ...] = ("sources", "code", "knowledge")
 Autonomy = Literal["suggest", "auto_if_evals", "auto"]
@@ -194,6 +194,8 @@ class Policy(_Strict):
     instructions: Autonomy = "suggest"
     """Anything else in the agent's own file: notes and settings (never the goal)."""
     dashboards: Autonomy = "suggest"
+    snippets: Autonomy = "auto"
+    """Saved code snippets and queries (``queries/*.yaml``): working code the agent reuses."""
     evals: Autonomy = "suggest"
 
 

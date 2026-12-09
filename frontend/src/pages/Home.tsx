@@ -51,14 +51,15 @@ export function HomePage() {
           icon="bot"
           title="No agents yet"
           action={
-            <Link to={`/p/${pid}/agents`}>
-              <Button variant="primary" icon="plus">
-                Create an agent
+            <Link to={`/p/${pid}/build`}>
+              <Button variant="primary" icon="sparkle">
+                Build one with AI
               </Button>
             </Link>
           }
         >
-          An agent is instructions plus the sources and tools it may use. Start from a preset and make it yours.
+          Describe what you want to keep an eye on. The assistant connects the data and drafts an agent with your goal and an approach to get there.
+          Its results show up here.
         </EmptyState>
       ) : (
         <div className="grid gap-8 lg:grid-cols-3">

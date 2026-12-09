@@ -231,6 +231,15 @@ class Store:
             raise KeyError(f"Saved query {path!r} not found")
         return parse_query(rel, text)
 
+    def saved_queries(self) -> list[SavedQueryDef]:
+        out = []
+        for info in self.list_files("query"):
+            try:
+                out.append(self.saved_query(info.path))
+            except (KeyError, DefinitionError):
+                continue
+        return out
+
     def eval_cases(self, agent: str | None = None) -> tuple[list[EvalCaseDef], dict[str, str]]:
         out, errors = [], {}
         for p in self.paths():

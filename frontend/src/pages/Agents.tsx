@@ -6,6 +6,61 @@ import { RunButton } from '../components/runs'
 import { Button, Card, EmptyState, ErrorNote, Field, Icon, Loading, Modal, PageHeader, RunStatusBadge } from '../ui'
 import { cx, inputCls, relTime } from '../lib'
 import { useProjectId } from '../hooks'
+import { BUILD_SUGGESTIONS, BUILDER } from '../components/build'
+
+/** The starting point: describe the agent, the setup assistant builds it (sources included). */
+function DescribeAgent({ projectId }: { projectId: number }) {
+  const nav = useNavigate()
+  const qc = useQueryClient()
+  const [text, setText] = useState('')
+  const start = useMutation({
+    mutationFn: (message: string) => api.createConversation(projectId, { agent: BUILDER, title: message.slice(0, 80), message }),
+    onSuccess: (c) => {
+      void qc.invalidateQueries({ queryKey: ['conversations'] })
+      nav(`/p/${projectId}/build/${c.id}`)
+    },
+  })
+  const submit = (t: string) => t.trim() && start.mutate(t.trim())
+  return (
+    <Card className="mb-6 p-5">
+      <div className="mb-2 flex items-center gap-2 font-semibold">
+        <Icon name="sparkle" className="size-4 text-sky-700" /> Describe a new agent
+      </div>
+      <form
+        className="flex items-end gap-2"
+        onSubmit={(e) => {
+          e.preventDefault()
+          submit(text)
+        }}
+      >
+        <textarea
+          className={cx(inputCls, 'min-h-[64px]')}
+          rows={2}
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !e.shiftKey) {
+              e.preventDefault()
+              submit(text)
+            }
+          }}
+          placeholder="Who is it for, what do they care about, and how would they go about it? Which systems hold the data?"
+        />
+        <Button type="submit" variant="primary" icon="send" loading={start.isPending} disabled={!text.trim()}>
+          Build
+        </Button>
+      </form>
+      <ErrorNote error={start.error} />
+      <div className="mt-3 flex flex-wrap gap-2">
+        {BUILD_SUGGESTIONS.slice(0, 2).map((s) => (
+          <button key={s} className="rounded-full border border-stone-200 bg-white px-3 py-1 text-xs text-stone-600 hover:bg-stone-50" onClick={() => submit(s)}>
+            {s}
+          </button>
+        ))}
+      </div>
+    </Card>
+  )
+}
 
 export function AgentsPage() {
   const pid = useProjectId()
@@ -15,13 +70,14 @@ export function AgentsPage() {
     <div>
       <PageHeader
         title="Agents"
-        subtitle="An agent is a file: instructions, the playbooks it follows, the sources and tools it may use, when it runs, and what it may change on its own."
+        subtitle="Each agent has a goal (what you care about, set by you) and an approach (how it goes about it, step by step, which it improves from your feedback)."
         actions={
-          <Button variant="primary" icon="plus" onClick={() => setCreating(true)}>
-            New agent
+          <Button icon="plus" onClick={() => setCreating(true)}>
+            From a preset
           </Button>
         }
       />
+      <DescribeAgent projectId={pid} />
       {agents.isLoading ? <Loading /> : <ErrorNote error={agents.error} />}
       {Object.entries(agents.data?.invalid ?? {}).map(([path, err]) => (
         <div key={path} className="mb-3">
@@ -29,8 +85,8 @@ export function AgentsPage() {
         </div>
       ))}
       {agents.data?.agents.length === 0 ? (
-        <EmptyState icon="bot" title="No agents yet" action={<Button variant="primary" onClick={() => setCreating(true)}>Create one</Button>}>
-          Start from a preset — a daily check, an explorer that learns your data, an analyst to ask — and change anything.
+        <EmptyState icon="bot" title="No agents yet" action={<Button onClick={() => setCreating(true)}>Start from a preset</Button>}>
+          Describe one above, or start from a preset (a customer success manager, an explorer that learns your data, an analyst to ask) and change anything.
         </EmptyState>
       ) : null}
       <div className="grid gap-4 md:grid-cols-2">
@@ -39,7 +95,14 @@ export function AgentsPage() {
             <div className="flex items-start justify-between gap-3">
               <Link to={`/p/${pid}/agents/${a.slug}`} className="min-w-0">
                 <h2 className="truncate font-semibold hover:underline">{a.name}</h2>
-                <p className="line-clamp-2 text-sm text-stone-600">{a.description || <span className="text-stone-400">No description</span>}</p>
+                {a.goal ? (
+                  <p className="line-clamp-2 text-sm text-stone-600">
+                    <span className="font-medium text-stone-500">Goal: </span>
+                    {a.goal.replace(/[#*_`]/g, '')}
+                  </p>
+                ) : (
+                  <p className="line-clamp-2 text-sm text-stone-600">{a.description || <span className="text-stone-400">No description</span>}</p>
+                )}
               </Link>
               <RunButton projectId={pid} agent={a.slug} size="sm" variant="secondary" label="Run" />
             </div>

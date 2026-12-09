@@ -8,10 +8,12 @@ the agent's instructions, its skills (playbooks), binding rules and facts.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from datetime import date
 from typing import Any, Protocol
 
+import yaml
 from pydantic_ai import Agent, DeferredToolRequests, ModelRetry, RunContext
 from pydantic_ai.exceptions import ApprovalRequired as PauseForApproval
 from pydantic_ai.models import Model
@@ -23,9 +25,10 @@ from ..domain import PanelProblem, extract_panels, missing_required, output_mode
 from ..frames import summarize
 from ..knowledge.defs import AgentDef, DefinitionError, OutputSpec, PanelSpec, QuerySpec
 from ..knowledge.store import InvalidPath, Store
+from ..llm import ModelRegistry
 from ..models import Comment, EvalRun, Finding, Project, Run
 from .codemode import CodeSandbox, code_mode_api_doc
-from .queries import QueryContext, QueryError
+from .queries import QueryContext, QueryError, py_literal
 from .trace import Recorder, preview
 
 
@@ -121,6 +124,49 @@ async def run_code(ctx: RunContext[AgentDeps], code: str) -> str:
     if ctx.deps.sandbox is None:
         raise ModelRetry("Code mode is not enabled for this agent; use call_tool instead.")
     return await ctx.deps.sandbox.run(code)
+
+
+async def save_snippet(
+    ctx: RunContext[AgentDeps], name: str, code: str, description: str, params: list[str] | None = None
+) -> str:
+    """Save a code snippet that worked, so later runs reuse it instead of rewriting it.
+
+    ``code`` is what you ran with `run_code` (sources are importable modules; the value of the last
+    expression is the result). ``params`` are variable names the code uses without defining them;
+    they are set before it runs, e.g. params=['days'] and code using ``days``. ``description`` says
+    what it returns. Saving under an existing name replaces that snippet (e.g. to fix it).
+    """
+    slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+    if not slug or not code.strip():
+        raise ModelRetry("A snippet needs a name and code.")
+    doc = {
+        "title": name,
+        "description": description,
+        "params": params or [],
+        "query": {"code": code.strip() + "\n"},
+    }
+    content = yaml.safe_dump(doc, sort_keys=False, allow_unicode=True, width=100)
+    reason = f"Reusable snippet: {description}"
+    return await _propose(ctx.deps, f"queries/{slug}.yaml", content, reason, "replace")
+
+
+async def run_snippet(ctx: RunContext[AgentDeps], name: str, params: dict[str, Any] | None = None) -> str:
+    """Run a saved snippet (see "Saved snippets" in your instructions) with values for its params."""
+    deps = ctx.deps
+    if deps.sandbox is None:
+        raise ModelRetry("Code mode is not enabled for this agent.")
+    try:
+        q = deps.store.saved_query(name)
+    except (KeyError, ValueError, InvalidPath, DefinitionError) as e:
+        raise ModelRetry(str(e)) from e
+    if not q.query.code:
+        raise ModelRetry(f"{name} is not a code snippet; use it in a dashboard or panel instead.")
+    values = params or {}
+    missing = [p for p in q.params if p not in values]
+    if missing:
+        raise ModelRetry(f"Missing params: {missing}")
+    prelude = "".join(f"{k} = {py_literal(v)}\n" for k, v in values.items())
+    return await deps.sandbox.run(prelude + q.query.code, label=f"snippet {q.slug}")
 
 
 # =========================================================================== tools: knowledge
@@ -373,7 +419,7 @@ async def run_agent(ctx: RunContext[AgentDeps], slug: str, input: str) -> str:
 
 TOOL_GROUPS: dict[str, list[Any]] = {
     "sources": [call_tool],
-    "code": [run_code],
+    "code": [run_code, run_snippet, save_snippet],
     "knowledge": [search_knowledge, read_page, propose_change, update_approach],
     "dashboards": [list_dashboards, run_dashboard, dashboard_options],
     "workspace": [recent_runs, read_run, recent_feedback, eval_results],
@@ -396,6 +442,11 @@ def tools_for(agent: AgentDef, *, reflect: bool = False) -> list[Any]:
         return list(REFLECT_TOOLS)
     tools: list[Any] = []
     for group in agent.tools:
+        if group == "setup":
+            from .setup import SETUP_TOOLS
+
+            tools.extend(SETUP_TOOLS)
+            continue
         tools.extend(t for t in TOOL_GROUPS.get(group, []) if t not in tools)
     if "code" in agent.tools and call_tool not in tools:
         tools.append(call_tool)  # tools that need approval can't be called from code
@@ -426,6 +477,20 @@ MECHANICS = """\
 """
 
 
+def _snippet_section(store: Store) -> str:
+    snippets = [q for q in store.saved_queries() if q.query.code]
+    if not snippets:
+        return ""
+    lines = [
+        f"- {q.slug}({', '.join(q.params)}): {q.description or q.title}"
+        for q in sorted(snippets, key=lambda q: q.slug)
+    ]
+    return (
+        "## Saved snippets (working code from earlier runs: `run_snippet` them before writing new code; "
+        "fix one by saving it again under the same name)\n" + "\n".join(lines)
+    )
+
+
 def _source_section(cs: ConnectorSet, code_mode: bool) -> str:
     src = ["## Data sources"]
     for name, oc in sorted(cs.connectors.items()):
@@ -448,9 +513,9 @@ def _source_section(cs: ConnectorSet, code_mode: bool) -> str:
         }
         out.append(
             "## Code mode\nPrefer `run_code` for anything that needs more than one call: fetch in parallel "
-            "with `asyncio.gather`, aggregate in code and return a compact result. Modules:\n```python\n"
-            + code_mode_api_doc(cs, extra)
-            + "\n```"
+            "with `asyncio.gather`, aggregate in code and return a compact result. When a snippet works and "
+            "you'll need it again, save it with `save_snippet`; next time, run it with `run_snippet` instead "
+            "of exploring again. Modules:\n```python\n" + code_mode_api_doc(cs, extra) + "\n```"
         )
     else:
         cat = []
@@ -535,6 +600,8 @@ def build_instructions(deps: AgentDeps, *, context: str = "") -> str:
 
     if "sources" in a.tools or "code" in a.tools:
         parts.append(_source_section(deps.connectors, deps.sandbox is not None))
+        if deps.sandbox is not None and (snips := _snippet_section(store)):
+            parts.append(snips)
     if "dashboards" in a.tools:
         dashes, _ = store.dashboards()
         if dashes:
@@ -556,16 +623,23 @@ def build_instructions(deps: AgentDeps, *, context: str = "") -> str:
 # =========================================================================== factory
 
 
-def resolve_model(model: str, agent: AgentDef, *, reflect: bool = False) -> Model | str:
+def resolve_model(
+    model: str, agent: AgentDef, *, reflect: bool = False, models: ModelRegistry | None = None
+) -> Model | str:
     if model == DEMO_MODEL:
         from ..demo.model import demo_model
 
         return demo_model("reflect" if reflect else agent.preset or "analyst")
-    return model
+    return models.build(model) if models is not None else model
 
 
 def build_agent(
-    model: str, agent: AgentDef, *, chat: bool = False, reflect: bool = False
+    model: str,
+    agent: AgentDef,
+    *,
+    chat: bool = False,
+    reflect: bool = False,
+    models: ModelRegistry | None = None,
 ) -> Agent[AgentDeps, Any]:
     tools = tools_for(agent, reflect=reflect)
     if chat:
@@ -574,7 +648,7 @@ def build_agent(
         # a run can end early, paused on tool calls that need a human's approval
         output = [output_model(OutputSpec() if reflect else agent.output), DeferredToolRequests]
     pa: Agent[AgentDeps, Any] = Agent(
-        resolve_model(model, agent, reflect=reflect),
+        resolve_model(model, agent, reflect=reflect, models=models),
         deps_type=AgentDeps,
         output_type=output,
         tools=tools,

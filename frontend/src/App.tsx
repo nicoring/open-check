@@ -9,6 +9,8 @@ const ActivityPage = page(() => import('./pages/Runs'), 'ActivityPage')
 const AgentPage = page(() => import('./pages/Agent'), 'AgentPage')
 const AgentsPage = page(() => import('./pages/Agents'), 'AgentsPage')
 const AskPage = page(() => import('./pages/Ask'), 'AskPage')
+const BuildPage = page(() => import('./pages/Build'), 'BuildPage')
+const ModelsPage = page(() => import('./pages/Models'), 'ModelsPage')
 const DashboardPage = page(() => import('./pages/Dashboard'), 'DashboardPage')
 const DashboardsPage = page(() => import('./pages/Dashboards'), 'DashboardsPage')
 const EvalsPage = page(() => import('./pages/Evals'), 'EvalsPage')
@@ -28,6 +30,9 @@ export default function App() {
         <Route path="/p/:pid" element={<ProjectLayout />}>
           <Route index element={<HomePage />} />
           <Route path="agents" element={<AgentsPage />} />
+          <Route path="build" element={<BuildPage />} />
+          <Route path="build/:cid" element={<BuildPage />} />
+          <Route path="models" element={<ModelsPage />} />
           <Route path="agents/:slug" element={<AgentPage />} />
           <Route path="dashboards" element={<DashboardsPage />} />
           <Route path="dashboards/:slug" element={<DashboardPage />} />

@@ -113,6 +113,30 @@ snippet runs at a time per session, so parallel tool calls from the model queue 
 to *ask* raises inside the sandbox (in a run: "use `call_tool` so the run can pause"; in a
 conversation: after queueing an approval request).
 
+Working code is kept: `save_snippet` writes a saved query whose query is code
+(`queries/<name>.yaml`, with `params` that are set as variables before it runs), the instructions
+list saved snippets, and `run_snippet` runs one in the same session. Dashboards can reference the
+same files (`ref: queries/<name>.yaml`).
+
+## Models
+
+`llm.ModelRegistry` reads the providers and default model configured in the app (table
+`app_settings`, key `llm`) and turns a model id `<provider>:<name>` into a pydantic-ai model with
+that provider's key and base URL (Anthropic, OpenAI Responses, OpenRouter, any OpenAI-compatible
+server). Ids whose prefix isn't a configured provider go to pydantic-ai unchanged, which reads
+keys from the environment. The registry is used for agent runs, conversations, reflection and
+the eval judge. Model resolution: the agent's `model`, else the app default, else the env
+setting, else the first provider's smallest model, else env keys, else `demo`.
+
+## The setup assistant
+
+`runtime/setup.py`: a built-in agent (`builder`) for conversations, not a workspace file. Its
+context lists the project's sources and agents; its tools are `fetch_url` (public http(s) only),
+`save_source` (HTTP or MCP, validated by building the connector), `try_source` (list or call a
+source's tools, approvals bypassed since a human is in the conversation and asked for it) and
+`save_agent` (a full agent draft with goal, approach, sources, schedule and the learning defaults,
+proposed for review). The offline demo model scripts it for the Hacker News example only.
+
 ## Evals
 
 A test case names an agent (its folder), an input, a snapshot and expectations. `start_eval`

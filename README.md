@@ -26,14 +26,21 @@ Requirements: Python 3.13 with [uv](https://docs.astral.sh/uv/), Node.js ≥ 22 
 uv sync
 (cd frontend && npm install && npm run build)    # builds the UI into frontend/dist
 
-# optional: a real model (any pydantic-ai provider works, see "How agents work")
-export ANTHROPIC_API_KEY=...
-
 uv run open-checker serve                         # http://127.0.0.1:8000
 ```
 
-Open the app and click **Load demo project**. Without an API key everything still works, using an
-offline, deterministic demo model that only understands the demo sources.
+Open the app and click **Load demo project**. Without a model everything still works, using an
+offline, deterministic demo model that only understands the demo sources. To use a real model,
+open **Models & keys** (bottom left) and add a provider: Anthropic, OpenAI, OpenRouter or any
+OpenAI-compatible server (Ollama, vLLM, LM Studio). A new provider starts with its smallest model
+(Claude Haiku, gpt-5-mini), so trying things out is cheap; pick another default there, or a model
+per agent under **Configure**. Keys in the environment (`ANTHROPIC_API_KEY`, …) work as well.
+
+**Start with Build with AI.** Describe what you want, e.g. *"an agent with the public Hacker News
+API that summarizes the latest trends and shares especially interesting articles"*. The setup
+assistant connects the data (it can read API docs, saves a REST source and tries it), then drafts
+an agent with your goal and a step-by-step approach, which you accept right in the conversation.
+With the offline demo model it knows only that Hacker News example.
 
 A tour of the demo (a fictional B2B SaaS, six customers, five systems, four planted situations
 that only show up when sources are combined):
@@ -139,7 +146,7 @@ Environment variables (or `.env`):
 | Variable | Default | |
 | --- | --- | --- |
 | `OPEN_CHECKER_DATA_DIR` | `data` | SQLite database and workspaces |
-| `OPEN_CHECKER_DEFAULT_MODEL` | derived | pydantic-ai model id; else `anthropic:claude-opus-5-5` if `ANTHROPIC_API_KEY`, `openai:gpt-5` if `OPENAI_API_KEY`, else `demo` |
+| `OPEN_CHECKER_DEFAULT_MODEL` | derived | pydantic-ai model id. The default chosen under **Models & keys** wins; then this; then the first provider added in the app (its smallest model); then `anthropic:claude-opus-5-5` if `ANTHROPIC_API_KEY`, `openai:gpt-5` if `OPENAI_API_KEY`, else `demo` |
 | `OPEN_CHECKER_SCHEDULER_ENABLED` | `true` | in-process cron for agent schedules (UTC) |
 | `OPEN_CHECKER_CODE_MODE_TIMEOUT_S` | `60` | per code execution |
 | `OPEN_CHECKER_CORS_ORIGINS` | `["http://localhost:5173"]` | for the dev server |

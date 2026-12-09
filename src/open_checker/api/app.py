@@ -16,7 +16,15 @@ from ..config import Settings, get_settings
 from ..db import Database
 from ..runtime.runner import Runtime
 from ..scheduler import AgentScheduler
-from . import routes_agents, routes_chat, routes_dashboards, routes_evals, routes_files, routes_projects
+from . import (
+    routes_agents,
+    routes_chat,
+    routes_dashboards,
+    routes_evals,
+    routes_files,
+    routes_llm,
+    routes_projects,
+)
 from .state import AppState
 
 log = logging.getLogger(__name__)
@@ -36,7 +44,7 @@ def create_app(settings: Settings | None = None, *, db: Database | None = None) 
     async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         await runtime.start()
         scheduler.start()
-        log.info("open-checker ready (default model: %s)", settings.resolve_default_model())
+        log.info("open-checker ready (default model: %s)", runtime.models.default_model())
         try:
             yield
         finally:
@@ -51,7 +59,15 @@ def create_app(settings: Settings | None = None, *, db: Database | None = None) 
         allow_methods=["*"],
         allow_headers=["*"],
     )
-    for r in (routes_projects, routes_agents, routes_files, routes_dashboards, routes_evals, routes_chat):
+    for r in (
+        routes_projects,
+        routes_agents,
+        routes_files,
+        routes_dashboards,
+        routes_evals,
+        routes_chat,
+        routes_llm,
+    ):
         app.include_router(r.router)
 
     @app.get("/api/health")

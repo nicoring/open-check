@@ -96,8 +96,19 @@ most like you to confirm or overrule. (The MVP's assumptions are in git history.
     delete `data/open_checker.db` (and `data/wikis/` from an MVP install). Existing agent files
     keep working without `## Goal` / `## Approach`; reload the demo (delete `data/`, then
     `open-checker seed-demo`) to see the goal-based Customer success manager.
-20. **Secrets**: connector configs are stored in plain text in SQLite; use `${ENV_VAR}`
-    placeholders. MCP stdio commands run with the server's permissions.
+20. **Secrets**: connector configs and model provider keys (Models & keys) are stored in plain
+    text in SQLite; the API never returns keys, only their last four characters. Use `${ENV_VAR}`
+    placeholders in sources. MCP stdio commands run with the server's permissions. Models & keys
+    is instance-wide (all projects), though it's reached from inside a project.
+20b. **The setup assistant** (`builder`, built in, not a workspace file) saves sources directly —
+    they are local configuration — but agents only as drafts you accept. Its `fetch_url` reads
+    public http(s) addresses only (private, loopback and link-local addresses are refused), to read
+    API docs or sample a response. It uses the default model; it has no file of its own to change.
+20c. **Saved snippets** are saved queries (`queries/*.yaml`) whose query is code. Agents with code
+    mode save working code with `save_snippet`, see the list in their instructions, and run one
+    with `run_snippet`. The `snippets` policy defaults to *auto*: snippets are working memory, and
+    a bad one is fixed by saving it again; set it to *suggest* to review them. A snippet used by a
+    dashboard can be changed by an agent that way.
 21. **Single user, no auth.** Anyone who can reach the port can do everything. Authors in the
     revision log are `user` or `agent:<slug>`.
 
@@ -109,13 +120,14 @@ most like you to confirm or overrule. (The MVP's assumptions are in git history.
     file are lost. Edit the file in Workspace if you keep comments there.
 24. **Configure form vs raw file**: the agent form covers every front-matter field; the raw file
     is always one click away and is what is saved.
-25. The navigation is organised by building block (Agents, Dashboards, Workspace, Tests, Sources)
-    plus the two places you act (Home, Review). *Ask* talks to any agent; the default is the
-    project's `analyst`.
+25. The navigation has three groups: **Results** (overview, review, activity, ask), **Agents**
+    (build with AI, agents, sources, dashboards, tests) and **Knowledge** (the workspace files).
+    *Build with AI* is the starting point; presets and the forms remain for exact control. *Ask*
+    talks to any agent; the default is the project's `analyst`.
 
 ## Environment notes
 
 26. Node.js was installed into `~/.local/node` on the build machine (no system changes, not added
     to your shell profile); the Makefile adds it to `PATH`. Use your own Node ≥ 22 if you prefer.
-27. The goal / approach / reflection / pause-and-resume round is not committed yet — the working
-    tree is left for you to review.
+27. Each round of changes is committed on `main`; pushing is left to you (no SSH key on the
+    build machine).

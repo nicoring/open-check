@@ -228,7 +228,7 @@ async def grade(
     low = text.lower()
     checks = []
     for exp in case.expect:
-        passed, detail = await _check(exp, low, text, findings, tool_calls, model, case)
+        passed, detail = await _check(runtime, exp, low, text, findings, tool_calls, model, case)
         checks.append({"expectation": exp.describe(), "passed": passed, "detail": detail})
     graded = [c for c in checks if c["passed"] is not None]
     if not graded:  # everything was skipped (e.g. only judge checks with the demo model)
@@ -244,6 +244,7 @@ def _finding_match(findings: list[Finding], needle: str) -> list[Finding]:
 
 
 async def _check(
+    runtime: Runtime,
     exp: Expectation,
     low: str,
     text: str,
@@ -272,7 +273,7 @@ async def _check(
     if model == DEMO_MODEL:
         return None, "skipped: the offline demo model can't judge; configure a real model"
     judge: Agent[None, Verdict] = Agent(
-        model,
+        runtime.models.build(model),
         output_type=Verdict,
         instructions=(
             "You grade the output of an AI agent against one expectation written by its team. Be strict and "

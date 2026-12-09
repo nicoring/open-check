@@ -516,8 +516,43 @@ const q = (params: Record<string, string | number | boolean | undefined | null>)
   new URLSearchParams(Object.entries(params).filter(([, v]) => v !== undefined && v !== null && v !== '').map(([k, v]) => [k, String(v)])).toString()
 const enc = (path: string) => path.split('/').map(encodeURIComponent).join('/')
 
+export interface LLMProvider {
+  id: string
+  kind: string
+  label: string
+  base_url: string | null
+  has_key: boolean
+  key_hint: string
+}
+
+export interface LLMKind {
+  kind: string
+  label: string
+  needs_key: boolean
+  needs_base_url: boolean
+  suggestions: string[]
+  key_url: string
+}
+
+export interface LLMConfig {
+  providers: LLMProvider[]
+  default_model: string | null
+  effective_model: string
+  demo_mode: boolean
+  kinds: LLMKind[]
+  suggestions: string[]
+}
+
 export const api = {
   system: () => get<SystemInfo>('/api/system'),
+
+  llm: () => get<LLMConfig>('/api/llm'),
+  saveProvider: (id: string, body: { kind: string; api_key?: string | null; base_url?: string | null }) =>
+    put<LLMConfig>(`/api/llm/providers/${encodeURIComponent(id)}`, body),
+  deleteProvider: (id: string) => request<LLMConfig>('DELETE', `/api/llm/providers/${encodeURIComponent(id)}`),
+  setDefaultModel: (model: string | null) => put<LLMConfig>('/api/llm/default', { model }),
+  providerModels: (id: string) => get<string[]>(`/api/llm/providers/${encodeURIComponent(id)}/models`),
+  testModel: (model: string) => post<{ ok: boolean; message: string; ms: number }>('/api/llm/test', { model }),
 
   projects: () => get<ProjectSummary[]>('/api/projects'),
   project: (id: number) => get<Project>(`/api/projects/${id}`),

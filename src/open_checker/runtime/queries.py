@@ -42,7 +42,7 @@ def interpolate(value: Any, variables: dict[str, Any]) -> Any:
     return value
 
 
-def _py_literal(v: Any) -> str:
+def py_literal(v: Any) -> str:
     return repr(json.loads(json.dumps(v, default=str)))
 
 
@@ -80,7 +80,7 @@ class QueryContext:
                 self._sandbox = CodeSandbox(
                     self.pool, self.connectors, self.recorder, timeout_s=self.timeout_s
                 )
-            prelude = "".join(f"{k} = {_py_literal(v)}\n" for k, v in variables.items())
+            prelude = "".join(f"{k} = {py_literal(v)}\n" for k, v in variables.items())
             try:
                 value, _ = await self._sandbox.evaluate(prelude + query.code)
             except CodeError as e:
